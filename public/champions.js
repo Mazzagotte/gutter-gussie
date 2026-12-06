@@ -35,7 +35,7 @@ function filter(){const q=norm(input.value);clear.hidden=!q;if(!q){showRepeat();
  if(!found.length){results.replaceChildren(el('p','champ-empty','No matching champions. Try a last name, team, association, or year from 2012 on.'));count.textContent='No matches';return}
  const ul=el('ul','champ-list');found.forEach(t=>ul.append(titleRow(t)));results.replaceChildren(ul);
  const yrs=new Set(found.map(t=>t.year)).size;count.textContent=`${found.length} ${found.length===1?'title':'titles'} across ${yrs} ${yrs===1?'tournament':'tournaments'}`}
-function search(q){input.value=q;filter();document.getElementById('tourney-champions').scrollIntoView({behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'})}
+function search(q){input.value=q;filter();if(location.hash!=='#tourney-champions')location.hash='#tourney-champions';else document.getElementById('tourney-champions').scrollIntoView({behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'})}
 input.addEventListener('input',filter);clear.addEventListener('click',()=>{input.value='';filter();input.focus()});filter();
 
 /* Titles by association: a title shared by two associations counts once for each. */
@@ -56,5 +56,6 @@ data.years.slice().sort((a,b)=>b.year-a.year).forEach(y=>{const li=el('li','cham
  if(y.year>latest)li.append(el('span','champ-tag','Upcoming'));
  else if(years.has(y.year)){const b=el('button','champ-host-link','Champions →');b.type='button';b.setAttribute('aria-label',`See the ${y.year} champions`);b.addEventListener('click',()=>search(String(y.year)));li.append(b)}
  hosts.append(li)});
+const next=data.years.filter(y=>y.year>latest&&y.host).sort((a,b)=>a.year-b.year)[0];if(next)document.getElementById('next-tourney').textContent=`The ${ordinal(next.annual)} annual tournament is in ${next.host} in ${next.year}. Dates, fees, and entry details will be posted when available.`;
 const past=data.years.filter(y=>y.year<=latest&&y.host);document.getElementById('champ-host-summary').textContent=`${past.length} tournaments in ${new Set(past.map(y=>y.host)).size} communities since ${Math.min(...past.map(y=>y.year))}.`;
 })();
