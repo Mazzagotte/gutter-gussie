@@ -11,6 +11,8 @@ The working version (form that saves applications, proof uploads, club admin) is
 | Page markup (all six pages; the menu switches between them) | `public/index.html` |
 | Styles | `public/styles.css` |
 | Menu, page switching, form preview, Hall of Fame search | `public/site.js` |
+| Past champions, titles by association, host sites (Tournament page) | `public/champions.js` |
+| Champion and host-site records — add each new year here | `public/champions-data.js` |
 | Fonts and images | `public/assets/` |
 
 `index.html` opens directly in a browser too, no server needed.
