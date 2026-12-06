@@ -71,7 +71,8 @@
     } catch (err) {
       app.innerHTML = `<div class="note red">${esc(err.message)}</div>`;
     }
-    app.focus({ preventScroll: true });
+    // move focus to the page for screen readers, but never steal it from a box someone is typing in
+    if (!app.contains(document.activeElement)) app.focus({ preventScroll: true });
   }
   window.addEventListener('hashchange', render);
 
@@ -151,40 +152,65 @@
   }
 
   // ---------- bowler list ----------
+  // The page is drawn once; typing or changing a filter only refreshes the results below,
+  // so the search box keeps focus and every keystroke.
   async function bowlers(query) {
     setNav('bowlers');
     const q = query.get('q') || '';
     const club = query.get('club') || '';
     const status = query.get('status') || '';
     const flag = query.get('flag') || '';
-    const page = Number(query.get('page') || 1);
-    const params = new URLSearchParams({ q, club, status, flag, page });
-    const data = await api(`bowlers?${params}`);
-    const pages = Math.max(1, Math.ceil(data.total / data.page_size));
-    const flagNote = flag === 'conflict'
-      ? '<div class="note">These bowlers share a GG# with someone else. Open each one and give the person who doesn’t own the number her correct GG#.</div>'
-      : flag === 'review' ? '<div class="note">The import couldn’t settle something on these records. Open each one, fix it, then press “Mark as checked”.</div>' : '';
+    let page = Number(query.get('page') || 1);
     app.innerHTML = `
       <div class="spread"><h1>Bowlers</h1><a class="btn" href="#/bowler/new">Add a bowler</a></div>
-      <form id="filters" class="search">
-        <input name="q" value="${esc(q)}" placeholder="Name, previous name, GG# or USBC #">
-        <select name="club">${clubOptions(club, 'All clubs')}</select>
-        <select name="status">
+      <form id="filters" class="search" autocomplete="off">
+        <input name="q" type="search" value="${esc(q)}" placeholder="Name, previous name, GG# or USBC #" aria-label="Search bowlers">
+        <select name="club" aria-label="Club">${clubOptions(club, 'All clubs')}</select>
+        <select name="status" aria-label="Status">
           <option value="">Any status</option>
           ${['active', 'inactive', 'moved', 'deceased'].map((s) => `<option value="${s}"${s === status ? ' selected' : ''}>${STATUS_LABEL[s]}</option>`).join('')}
           <option value="none"${status === 'none' ? ' selected' : ''}>Not recorded</option>
         </select>
-        <select name="flag">
+        <select name="flag" aria-label="Show">
           <option value="">All records</option>
           <option value="conflict"${flag === 'conflict' ? ' selected' : ''}>Shared GG#</option>
           <option value="review"${flag === 'review' ? ' selected' : ''}>Needs checking</option>
         </select>
       </form>
-      ${flagNote}
-      <p class="muted small">${fmtNum(data.total)} found</p>
+      <div id="flagnote"></div>
+      <p class="muted small" id="count" aria-live="polite">Searching…</p>
       <div class="table-wrap"><table>
         <thead><tr><th class="num">GG#</th><th>Name</th><th>Club</th><th>Status</th><th class="num">Years bowled</th><th class="num">Last bowled</th><th></th></tr></thead>
-        <tbody>${data.bowlers.map((b) => `
+        <tbody id="rows"></tbody></table></div>
+      <div class="pager">
+        <button type="button" class="ghost small" id="prev">← Previous</button>
+        <span class="muted small" id="pageinfo"></span>
+        <button type="button" class="ghost small" id="next">Next →</button>
+      </div>`;
+
+    const f = $('#filters');
+    let latest = 0;
+    const load = async () => {
+      const params = new URLSearchParams({ q: f.q.value.trim(), club: f.club.value, status: f.status.value, flag: f.flag.value, page });
+      for (const [k, v] of [...params]) if (!v || (k === 'page' && v === '1')) params.delete(k);
+      // update the address without redrawing the page (back button still returns to this search)
+      history.replaceState(null, '', `#/bowlers${params.toString() ? '?' + params : ''}`);
+      const ticket = ++latest;
+      let data;
+      try {
+        data = await api(`bowlers?${params}`);
+      } catch (err) {
+        if (ticket === latest) $('#count').textContent = err.message;
+        return;
+      }
+      if (ticket !== latest) return; // a newer search has started; ignore this older answer
+      const pages = Math.max(1, Math.ceil(data.total / data.page_size));
+      const fl = f.flag.value;
+      $('#flagnote').innerHTML = fl === 'conflict'
+        ? '<div class="note">These bowlers share a GG# with someone else. Open each one and give the person who doesn’t own the number her correct GG#.</div>'
+        : fl === 'review' ? '<div class="note">The import couldn’t settle something on these records. Open each one, fix it, then press “Mark as checked”.</div>' : '';
+      $('#count').textContent = `${fmtNum(data.total)} found`;
+      $('#rows').innerHTML = data.bowlers.map((b) => `
           <tr class="click" data-id="${b.id}">
             <td class="num">${esc(b.gg_number ?? '')}${b.gg_conflict ? ' <span class="tag red">shared</span>' : ''}</td>
             <td><a href="#/bowler/${b.id}">${esc(b.last_name)}, ${esc(b.first_name)}</a>${b.previous_names ? ` <span class="muted small">(${esc(b.previous_names)})</span>` : ''}</td>
@@ -193,33 +219,29 @@
             <td class="num">${b.years_bowled || ''}</td>
             <td class="num">${b.last_year || ''}</td>
             <td>${b.needs_review ? '<span class="tag gold">check</span>' : ''}</td>
-          </tr>`).join('') || '<tr><td colspan="7" class="muted">No bowlers match.</td></tr>'}
-        </tbody></table></div>
-      <div class="pager">
-        <button class="ghost small" id="prev" ${page <= 1 ? 'disabled' : ''}>← Previous</button>
-        <span class="muted small">Page ${page} of ${pages}</span>
-        <button class="ghost small" id="next" ${page >= pages ? 'disabled' : ''}>Next →</button>
-      </div>`;
-    const go = (p) => {
-      const f = $('#filters');
-      const params2 = new URLSearchParams({ q: f.q.value.trim(), club: f.club.value, status: f.status.value, flag: f.flag.value, page: p });
-      for (const [k, v] of [...params2]) if (!v || (k === 'page' && v === '1')) params2.delete(k);
-      location.hash = `#/bowlers?${params2}`;
+          </tr>`).join('') || '<tr><td colspan="7" class="muted">No bowlers match.</td></tr>';
+      $('#pageinfo').textContent = `Page ${page} of ${pages}`;
+      $('#prev').disabled = page <= 1;
+      $('#next').disabled = page >= pages;
     };
+
     let timer;
-    $('#filters').addEventListener('input', (e) => {
+    f.addEventListener('input', (e) => {
       clearTimeout(timer);
-      timer = setTimeout(() => go(1), e.target.name === 'q' ? 400 : 0);
+      page = 1;
+      timer = setTimeout(load, e.target.name === 'q' ? 250 : 0);
     });
-    $('#filters').addEventListener('submit', (e) => { e.preventDefault(); go(1); });
-    $('#prev').addEventListener('click', () => go(page - 1));
-    $('#next').addEventListener('click', () => go(page + 1));
-    $$('tr.click').forEach((tr) => tr.addEventListener('click', (e) => {
-      if (e.target.tagName !== 'A') location.hash = `#/bowler/${tr.dataset.id}`;
-    }));
-    // keep the cursor in the search box while typing
-    const qi = $('#filters').q;
-    if (document.activeElement === document.body || document.activeElement === app) { qi.focus(); qi.setSelectionRange(qi.value.length, qi.value.length); }
+    f.addEventListener('submit', (e) => { e.preventDefault(); clearTimeout(timer); page = 1; load(); });
+    $('#prev').addEventListener('click', () => { page = Math.max(1, page - 1); load(); window.scrollTo(0, 0); });
+    $('#next').addEventListener('click', () => { page += 1; load(); window.scrollTo(0, 0); });
+    $('#rows').addEventListener('click', (e) => {
+      const tr = e.target.closest('tr.click');
+      if (tr && e.target.tagName !== 'A') location.hash = `#/bowler/${tr.dataset.id}`;
+    });
+
+    f.q.focus();
+    f.q.setSelectionRange(f.q.value.length, f.q.value.length);
+    await load();
   }
 
   // ---------- one bowler ----------
