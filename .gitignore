@@ -1,3 +1,6 @@
 node_modules
 .wrangler
 .dev.vars
+# member data never goes in this public repo
+seed/
+*.xlsx

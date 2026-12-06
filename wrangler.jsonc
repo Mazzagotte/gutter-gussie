@@ -1,14 +1,20 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  // Static mockup of the Idaho Gutter Gussie Club site. No Worker code yet: Cloudflare serves public/ as-is.
-  // The working membership application + club admin lives on the membership-backend branch for later.
+  // Idaho Gutter Gussie Club site. public/ is served as-is; the Worker only handles /api/* (club records).
   "name": "gutter-gussie",
+  "main": "src/index.js",
   "compatibility_date": "2026-10-01",
   "routes": [{ "pattern": "guttergussie.mazzagotte.dev", "custom_domain": true }],
   "workers_dev": false,
   "preview_urls": false,
   "assets": {
     "directory": "./public",
-    "not_found_handling": "404-page"
-  }
+    "binding": "ASSETS",
+    "not_found_handling": "404-page",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "gutter-gussie", "database_id": "407ca3cc-833e-44ac-a4f7-e4a8807f9e37", "migrations_dir": "migrations" }
+  ],
+  "observability": { "enabled": true }
 }

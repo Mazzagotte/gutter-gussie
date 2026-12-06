@@ -1,0 +1,595 @@
+// Club Records manager page. Talks to the Worker API under /api/.
+(() => {
+  'use strict';
+
+  const app = document.getElementById('app');
+  let clubsCache = null;
+
+  // ---------- helpers ----------
+  const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const $ = (sel, root = app) => root.querySelector(sel);
+  const $$ = (sel, root = app) => [...root.querySelectorAll(sel)];
+  const fmtNum = (n) => (n == null ? '' : Number(n).toLocaleString());
+  const fullName = (b) => `${b.first_name || ''} ${b.last_name || ''}`.trim() || '(no name)';
+  const STATUS_LABEL = { '': 'Not recorded', active: 'Active', inactive: 'Inactive', moved: 'Moved', deceased: 'Deceased' };
+
+  async function api(path, opts = {}) {
+    const res = await fetch(`/api/${path}`, {
+      method: opts.method || 'GET',
+      headers: opts.body ? { 'content-type': 'application/json' } : {},
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+    });
+    let data = null;
+    try { data = await res.json(); } catch { /* empty */ }
+    if (!res.ok) throw new Error((data && data.error) || `Request failed (${res.status})`);
+    return data;
+  }
+
+  let toastTimer;
+  function toast(msg, isError = false) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.className = `show${isError ? ' err' : ''}`;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { t.className = ''; }, isError ? 5000 : 2500);
+  }
+
+  async function getClubs(force = false) {
+    if (!clubsCache || force) clubsCache = await api('clubs');
+    return clubsCache;
+  }
+
+  function clubOptions(selected, blankLabel = '— None —') {
+    return `<option value="">${esc(blankLabel)}</option>` + clubsCache
+      .map((c) => `<option value="${c.id}"${String(c.id) === String(selected) ? ' selected' : ''}>${esc(c.name)}</option>`).join('');
+  }
+
+  function statusTag(s) {
+    if (!s) return '';
+    const cls = s === 'deceased' ? '' : s === 'active' ? 'green' : 'gold';
+    return `<span class="tag ${cls}">${esc(STATUS_LABEL[s] || s)}</span>`;
+  }
+
+  function setNav(name) {
+    $$('[data-nav]', document).forEach((a) => a.classList.toggle('on', a.dataset.nav === name));
+  }
+
+  // ---------- router ----------
+  async function render() {
+    const hash = location.hash.replace(/^#\/?/, '');
+    const [view, arg] = hash.split('/');
+    const query = new URLSearchParams(hash.includes('?') ? hash.slice(hash.indexOf('?') + 1) : '');
+    try {
+      await getClubs();
+      if (!view) await home();
+      else if (view.startsWith('bowlers')) await bowlers(query);
+      else if (view === 'bowler') await bowler(arg);
+      else if (view === 'tournaments') await tournaments();
+      else if (view === 'tournament') await tournament(Number(arg));
+      else if (view.startsWith('averages')) await averages();
+      else app.innerHTML = '<p>Page not found. <a href="#/">Back to overview</a></p>';
+    } catch (err) {
+      app.innerHTML = `<div class="note red">${esc(err.message)}</div>`;
+    }
+    app.focus({ preventScroll: true });
+  }
+  window.addEventListener('hashchange', render);
+
+  // ---------- overview ----------
+  async function home() {
+    setNav('home');
+    const s = await api('summary');
+    if (!s.bowlers) return renderSeed();
+    app.innerHTML = `
+      <h1>Overview</h1>
+      <div class="cards">
+        <a class="stat" href="#/bowlers"><b>${fmtNum(s.bowlers)}</b>Bowlers on record</a>
+        ${s.latest_year ? `<a class="stat" href="#/tournament/${s.latest_year}"><b>${fmtNum(s.bowled_latest_year)}</b>Bowled in ${s.latest_year}</a>` : ''}
+        <a class="stat ${s.gg_conflicts ? 'warn' : ''}" href="#/bowlers?flag=conflict"><b>${fmtNum(s.gg_conflicts)}</b>Share a GG# with someone else</a>
+        <a class="stat ${s.needs_review ? 'warn' : ''}" href="#/bowlers?flag=review"><b>${fmtNum(s.needs_review)}</b>Records to check</a>
+        <a class="stat ${s.unmatched_results ? 'warn' : ''}" href="#/tournaments"><b>${fmtNum(s.unmatched_results)}</b>Tournament scores without a bowler</a>
+      </div>
+      <div class="card">
+        <h2>Find a bowler</h2>
+        <form id="quick" class="row">
+          <input name="q" placeholder="Name, GG# or USBC #" style="max-width:420px" autofocus>
+          <button>Search</button>
+          <a class="btn ghost" href="#/bowler/new">Add a bowler</a>
+        </form>
+      </div>`;
+    $('#quick').addEventListener('submit', (e) => {
+      e.preventDefault();
+      location.hash = `#/bowlers?q=${encodeURIComponent(e.target.q.value.trim())}`;
+    });
+  }
+
+  function renderSeed() {
+    app.innerHTML = `
+      <h1>Load the old spreadsheets</h1>
+      <div class="card">
+        <p>The database is empty. Choose the <b>seed.json</b> file made from the Membership and Averages spreadsheets to load every bowler,
+        the years they bowled, and the 2021–2025 scores. This only runs once; it won't load again after bowlers are in.</p>
+        <div class="drop"><input type="file" id="seedfile" accept=".json,application/json"></div>
+        <div id="seedprog" hidden><div class="progress"><span></span></div><p class="muted small" id="seedmsg"></p></div>
+      </div>`;
+    $('#seedfile').addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      let data;
+      try { data = JSON.parse(await file.text()); } catch { return toast('That file isn’t valid JSON.', true); }
+      if (!data.bowlers || !data.clubs) return toast('That doesn’t look like the seed file.', true);
+      e.target.disabled = true;
+      $('#seedprog').hidden = false;
+      const bar = $('#seedprog span');
+      const msg = $('#seedmsg');
+      const jobs = [['clubs', [data.clubs]]];
+      const chunk = (arr, n) => { const out = []; for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n)); return out; };
+      jobs.push(['bowlers', chunk(data.bowlers, 600)], ['bowler_years', chunk(data.years, 1500)],
+        ['results', chunk(data.results, 1000)], ['unmatched_results', chunk(data.unmatched, 500)]);
+      const totalParts = jobs.reduce((s, [, parts]) => s + parts.length, 0);
+      let done = 0;
+      try {
+        for (const [kind, parts] of jobs) {
+          let start = 1;
+          for (const rows of parts) {
+            msg.textContent = `Loading ${kind.replace('_', ' ')}…`;
+            await api('setup/seed', { method: 'POST', body: { kind, rows, start_id: start } });
+            start += rows.length;
+            done++;
+            bar.style.width = `${Math.round((done / totalParts) * 100)}%`;
+          }
+        }
+        msg.textContent = 'Done.';
+        toast('Old spreadsheets loaded');
+        await getClubs(true);
+        setTimeout(render, 600);
+      } catch (err) {
+        msg.textContent = err.message;
+        toast(err.message, true);
+      }
+    });
+  }
+
+  // ---------- bowler list ----------
+  async function bowlers(query) {
+    setNav('bowlers');
+    const q = query.get('q') || '';
+    const club = query.get('club') || '';
+    const status = query.get('status') || '';
+    const flag = query.get('flag') || '';
+    const page = Number(query.get('page') || 1);
+    const params = new URLSearchParams({ q, club, status, flag, page });
+    const data = await api(`bowlers?${params}`);
+    const pages = Math.max(1, Math.ceil(data.total / data.page_size));
+    const flagNote = flag === 'conflict'
+      ? '<div class="note">These bowlers share a GG# with someone else. Open each one and give the person who doesn’t own the number her correct GG#.</div>'
+      : flag === 'review' ? '<div class="note">The import couldn’t settle something on these records. Open each one, fix it, then press “Mark as checked”.</div>' : '';
+    app.innerHTML = `
+      <div class="spread"><h1>Bowlers</h1><a class="btn" href="#/bowler/new">Add a bowler</a></div>
+      <form id="filters" class="search">
+        <input name="q" value="${esc(q)}" placeholder="Name, previous name, GG# or USBC #">
+        <select name="club">${clubOptions(club, 'All clubs')}</select>
+        <select name="status">
+          <option value="">Any status</option>
+          ${['active', 'inactive', 'moved', 'deceased'].map((s) => `<option value="${s}"${s === status ? ' selected' : ''}>${STATUS_LABEL[s]}</option>`).join('')}
+          <option value="none"${status === 'none' ? ' selected' : ''}>Not recorded</option>
+        </select>
+        <select name="flag">
+          <option value="">All records</option>
+          <option value="conflict"${flag === 'conflict' ? ' selected' : ''}>Shared GG#</option>
+          <option value="review"${flag === 'review' ? ' selected' : ''}>Needs checking</option>
+        </select>
+      </form>
+      ${flagNote}
+      <p class="muted small">${fmtNum(data.total)} found</p>
+      <div class="table-wrap"><table>
+        <thead><tr><th class="num">GG#</th><th>Name</th><th>Club</th><th>Status</th><th class="num">Years bowled</th><th class="num">Last bowled</th><th></th></tr></thead>
+        <tbody>${data.bowlers.map((b) => `
+          <tr class="click" data-id="${b.id}">
+            <td class="num">${esc(b.gg_number ?? '')}${b.gg_conflict ? ' <span class="tag red">shared</span>' : ''}</td>
+            <td><a href="#/bowler/${b.id}">${esc(b.last_name)}, ${esc(b.first_name)}</a>${b.previous_names ? ` <span class="muted small">(${esc(b.previous_names)})</span>` : ''}</td>
+            <td>${esc(b.club || '')}</td>
+            <td>${statusTag(b.status)}</td>
+            <td class="num">${b.years_bowled || ''}</td>
+            <td class="num">${b.last_year || ''}</td>
+            <td>${b.needs_review ? '<span class="tag gold">check</span>' : ''}</td>
+          </tr>`).join('') || '<tr><td colspan="7" class="muted">No bowlers match.</td></tr>'}
+        </tbody></table></div>
+      <div class="pager">
+        <button class="ghost small" id="prev" ${page <= 1 ? 'disabled' : ''}>← Previous</button>
+        <span class="muted small">Page ${page} of ${pages}</span>
+        <button class="ghost small" id="next" ${page >= pages ? 'disabled' : ''}>Next →</button>
+      </div>`;
+    const go = (p) => {
+      const f = $('#filters');
+      const params2 = new URLSearchParams({ q: f.q.value.trim(), club: f.club.value, status: f.status.value, flag: f.flag.value, page: p });
+      for (const [k, v] of [...params2]) if (!v || (k === 'page' && v === '1')) params2.delete(k);
+      location.hash = `#/bowlers?${params2}`;
+    };
+    let timer;
+    $('#filters').addEventListener('input', (e) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => go(1), e.target.name === 'q' ? 400 : 0);
+    });
+    $('#filters').addEventListener('submit', (e) => { e.preventDefault(); go(1); });
+    $('#prev').addEventListener('click', () => go(page - 1));
+    $('#next').addEventListener('click', () => go(page + 1));
+    $$('tr.click').forEach((tr) => tr.addEventListener('click', (e) => {
+      if (e.target.tagName !== 'A') location.hash = `#/bowler/${tr.dataset.id}`;
+    }));
+    // keep the cursor in the search box while typing
+    const qi = $('#filters').q;
+    if (document.activeElement === document.body || document.activeElement === app) { qi.focus(); qi.setSelectionRange(qi.value.length, qi.value.length); }
+  }
+
+  // ---------- one bowler ----------
+  async function bowler(id) {
+    setNav('bowlers');
+    const isNew = id === 'new';
+    const data = isNew
+      ? { bowler: { status: 'active', games_200: 0 }, years: [], results: [], same_gg: [], average: null }
+      : await api(`bowlers/${id}`);
+    const b = data.bowler;
+    let years = data.years.map((y) => ({ year: y.year, uncertain: y.uncertain }));
+    const f = (name, label, opts = {}) => `
+      <div class="field ${opts.wide ? 'wide' : ''}"><label for="f-${name}">${label}</label>
+        <input id="f-${name}" name="${name}" value="${esc(b[name] ?? '')}" ${opts.type ? `type="${opts.type}"` : ''} ${opts.ph ? `placeholder="${esc(opts.ph)}"` : ''}></div>`;
+    const avg = data.average;
+
+    app.innerHTML = `
+      <p><a href="javascript:history.back()">← Back</a></p>
+      <div class="spread">
+        <h1>${isNew ? 'Add a bowler' : esc(fullName(b))}${b.gg_number ? ` <span class="muted">#${esc(b.gg_number)}</span>` : ''}</h1>
+        <div class="row">${statusTag(b.status)}${b.original_member ? '<span class="tag gold">Original Member</span>' : ''}</div>
+      </div>
+      ${data.same_gg.length ? `<div class="note red">GG# ${esc(b.gg_number)} is also on: ${data.same_gg.map((o) => `<a href="#/bowler/${o.id}">${esc(fullName(o))}</a> (${esc(o.club || 'no club')})`).join(', ')}. One of them needs a different number.</div>` : ''}
+      ${b.review_note ? `<div class="note"><b>To check:</b> ${esc(b.review_note)} <button type="button" class="small ghost" id="clear-review" style="margin-left:8px">Mark as checked</button></div>` : ''}
+      <form id="bf">
+        <div class="two">
+          <div>
+            <div class="card"><h2>Bowler</h2><div class="grid">
+              ${f('first_name', 'First name')}${f('last_name', 'Last name')}
+              ${f('previous_names', 'Previous names', { ph: 'Maiden or earlier names' })}
+              ${f('gg_number', 'Gutter Gussie #', { type: 'number' })}
+              <div class="field"><label for="f-club_id">Club</label><select id="f-club_id" name="club_id">${clubOptions(b.club_id)}</select></div>
+              ${f('usbc_number', 'USBC #', { ph: '1234-56789' })}
+            </div></div>
+            <div class="card"><h2>Contact</h2><div class="grid">
+              ${f('address', 'Street address', { wide: true })}${f('city', 'City')}${f('state', 'State', { ph: 'ID' })}${f('zip', 'ZIP')}
+              ${f('phone', 'Phone', { type: 'tel' })}${f('email', 'Email', { type: 'email' })}
+            </div></div>
+            <div class="card"><h2>Membership</h2><div class="grid">
+              ${f('qualified_date', 'Qualified (year joined)', { ph: 'YYYY-MM-DD or YYYY' })}
+              ${f('qualifying_score', 'Qualifying game / series', { type: 'number' })}
+              <div class="field"><label for="f-status">Status</label><select id="f-status" name="status">
+                ${['', 'active', 'inactive', 'moved', 'deceased'].map((s) => `<option value="${s}"${s === (b.status || '') ? ' selected' : ''}>${STATUS_LABEL[s]}</option>`).join('')}
+              </select></div>
+              ${f('status_note', 'Status note', { ph: 'e.g. deceased March 2, 1997' })}
+              <label class="check"><input type="checkbox" name="original_member" ${b.original_member ? 'checked' : ''}> Original Member (OM)</label>
+              <div class="field wide"><label for="f-notes">Notes</label><textarea id="f-notes" name="notes">${esc(b.notes || '')}</textarea></div>
+            </div></div>
+          </div>
+          <div>
+            <div class="card">
+              <h2>Average</h2>
+              ${avg ? `<div class="avg"><b>${avg.value ?? '—'}</b><span class="tag ${avg.method === '27-game' ? 'green' : 'gold'}">${esc(avg.method)}</span></div>
+                <p class="muted small">${esc(avg.note || '')}</p>` : '<p class="muted small">Shown after saving.</p>'}
+              <div class="grid" style="grid-template-columns:1fr 1fr">
+                ${f('usbc_average', 'USBC average', { type: 'number' })}${f('usbc_average_season', 'Season', { ph: '2025-26' })}
+              </div>
+              <p class="muted small">27-game average (last three years bowled ÷ 27) is used once she has 3 years bowled with scores; until then her USBC average is used.</p>
+            </div>
+            <div class="card">
+              <h2>Years bowled <span class="muted" id="ycount"></span></h2>
+              <div class="years" id="years"></div>
+              <div class="row"><input id="newyear" type="number" placeholder="Add a year" style="max-width:140px"><button type="button" class="ghost small" id="addyear">Add</button></div>
+              <div class="grid" style="margin-top:12px;grid-template-columns:1fr 1fr">
+                ${f('legacy_years_bowled', 'Count from old sheet', { type: 'number' })}
+                ${f('games_200', '# of 200 games', { type: 'number' })}
+              </div>
+              <p class="muted small">Years bowled = the longer of the year list or the old sheet’s count (some early years were never listed).</p>
+            </div>
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:24px"><button>${isNew ? 'Add bowler' : 'Save changes'}</button><span class="muted small" id="saved"></span></div>
+      </form>
+      ${isNew ? '' : `<div class="card"><h2>Tournament scores</h2>
+        ${data.results.length ? `<div class="table-wrap"><table><thead><tr><th>Year</th><th class="num">Event 1</th><th class="num">Event 2</th><th class="num">Event 3</th><th class="num">Total</th><th>Placing</th><th>Award</th></tr></thead><tbody>
+          ${data.results.map((r) => `<tr><td><a href="#/tournament/${r.year}">${r.year}</a></td><td class="num">${r.event1 ?? ''}</td><td class="num">${r.event2 ?? ''}</td><td class="num">${r.event3 ?? ''}</td><td class="num"><b>${r.total ?? ''}</b></td><td>${esc(r.placing)}</td><td>${esc(r.award)}</td></tr>`).join('')}
+          </tbody></table></div>` : '<p class="muted">No scores on record yet. Scores are added from a tournament year’s standings.</p>'}
+      </div>`}`;
+
+    const drawYears = () => {
+      years.sort((x, y) => x.year - y.year);
+      $('#years').innerHTML = years.map((y, i) => `<span class="chip ${y.uncertain ? 'unsure' : ''}" title="${y.uncertain ? 'Marked with ? in the old sheet' : ''}">${y.year}${y.uncertain ? '?' : ''}<button type="button" data-i="${i}" aria-label="Remove ${y.year}">×</button></span>`).join('') || '<span class="muted small">None listed</span>';
+      $('#ycount').textContent = years.length ? `(${years.length})` : '';
+      $$('#years button').forEach((btn) => btn.addEventListener('click', () => { years.splice(Number(btn.dataset.i), 1); drawYears(); }));
+    };
+    drawYears();
+    const addYear = () => {
+      const v = Number($('#newyear').value);
+      if (!Number.isInteger(v) || v < 1950 || v > 2100) return toast('Enter a 4-digit year', true);
+      if (!years.some((y) => y.year === v)) years.push({ year: v, uncertain: 0 });
+      $('#newyear').value = '';
+      drawYears();
+    };
+    $('#addyear').addEventListener('click', addYear);
+    $('#newyear').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addYear(); } });
+
+    const form = $('#bf');
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const payload = {};
+      for (const el of form.elements) {
+        if (!el.name || el.id === 'newyear') continue;
+        payload[el.name] = el.type === 'checkbox' ? el.checked : el.value;
+      }
+      payload.years = years;
+      try {
+        const saved = await api(isNew ? 'bowlers' : `bowlers/${id}`, { method: isNew ? 'POST' : 'PUT', body: payload });
+        toast('Saved');
+        if (isNew) location.hash = `#/bowler/${saved.bowler.id}`;
+        else render();
+      } catch (err) { toast(err.message, true); }
+    });
+    const clear = $('#clear-review');
+    if (clear) clear.addEventListener('click', async () => {
+      try { await api(`bowlers/${id}`, { method: 'PUT', body: { review_note: '' } }); toast('Marked as checked'); render(); } catch (err) { toast(err.message, true); }
+    });
+  }
+
+  // ---------- tournaments ----------
+  async function tournaments() {
+    setNav('tournaments');
+    const list = await api('tournaments');
+    app.innerHTML = `
+      <div class="spread"><h1>Tournament years</h1>
+        <form id="newyear" class="row"><input name="year" type="number" placeholder="Year" style="max-width:120px" required><button>Open year</button></form></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Year</th><th>Location</th><th>Dates</th><th class="num">Bowled</th><th class="num">With scores</th><th></th></tr></thead>
+        <tbody>${list.map((t) => `<tr class="click" data-year="${t.year}">
+          <td><a href="#/tournament/${t.year}"><b>${t.year}</b></a></td><td>${esc(t.location || '')}</td><td>${esc(t.dates || '')}</td>
+          <td class="num">${fmtNum(t.bowlers)}</td><td class="num">${t.with_scores ? fmtNum(t.with_scores) : ''}</td>
+          <td>${t.unmatched ? `<span class="tag red">${t.unmatched} unmatched</span>` : ''}</td></tr>`).join('')}
+        </tbody></table></div>`;
+    $('#newyear').addEventListener('submit', (e) => { e.preventDefault(); location.hash = `#/tournament/${e.target.year.value}`; });
+    $$('tr.click').forEach((tr) => tr.addEventListener('click', () => { location.hash = `#/tournament/${tr.dataset.year}`; }));
+  }
+
+  async function tournament(year) {
+    setNav('tournaments');
+    const t = await api(`tournaments/${year}`);
+    const info = t.info;
+    const inp = (name, label, wide) => `<div class="field ${wide ? 'wide' : ''}"><label for="t-${name}">${label}</label><input id="t-${name}" name="${name}" value="${esc(info[name] || '')}"></div>`;
+    app.innerHTML = `
+      <p><a href="#/tournaments">← All years</a></p>
+      <h1>${year} Tournament</h1>
+      <form id="tf" class="card"><div class="grid">
+        ${inp('location', 'Location')}${inp('dates', 'Dates')}${inp('events', 'Events')}${inp('divisions', 'Divisions')}
+        <div class="field wide"><label for="t-notes">Notes</label><textarea id="t-notes" name="notes">${esc(info.notes || '')}</textarea></div>
+      </div><button>Save year details</button></form>
+
+      <div class="card">
+        <h2>Upload standings</h2>
+        <p class="muted small">An Excel or CSV file with a <b>Name</b> column (or First / Last), and <b>Event 1</b>, <b>Event 2</b>, <b>Event 3</b> and <b>Total</b> columns. A <b>GG#</b> column is used for matching if there is one. You’ll check every match before anything is saved.</p>
+        <div class="drop"><input type="file" id="standings" accept=".xlsx,.xls,.csv"></div>
+        <div id="preview"></div>
+      </div>
+
+      ${t.unmatched.length ? `<div class="card"><h2>Scores without a bowler (${t.unmatched.length})</h2>
+        <p class="muted small">These names from the standings didn’t match exactly one bowler. Pick the right one, or search by name or GG#.</p>
+        <div class="table-wrap"><table><thead><tr><th>Name in standings</th><th class="num">Total</th><th>Pick the bowler</th><th></th></tr></thead><tbody>
+        ${t.unmatched.map((u) => `<tr data-u="${u.id}"><td><b>${esc(u.name)}</b></td><td class="num">${u.total ?? ''}</td>
+          <td>${u.candidates.map((c) => `<button type="button" class="ghost small pick" data-b="${c.id}">${esc(fullName(c))} #${esc(c.gg_number ?? '?')} · ${esc(c.club || '')}</button>`).join(' ')}
+            <div class="row" style="margin-top:6px"><input class="find" placeholder="Search name or GG#" style="max-width:220px"><span class="found"></span></div></td>
+          <td><button type="button" class="danger small dismiss">Remove</button></td></tr>`).join('')}
+        </tbody></table></div></div>` : ''}
+
+      <div class="card">
+        <div class="spread"><h2 style="margin:0">Scores (${t.results.length})</h2>${t.results.length ? '<button type="button" class="ghost small" id="csv">Download CSV</button>' : ''}</div>
+        ${t.results.length ? `<div class="table-wrap"><table><thead><tr><th class="num">#</th><th>Bowler</th><th>Club</th><th class="num">Event 1</th><th class="num">Event 2</th><th class="num">Event 3</th><th class="num">Total</th><th>Placing</th><th>Award</th><th></th></tr></thead><tbody>
+          ${t.results.map((r, i) => `<tr data-r="${r.id}"><td class="num muted">${i + 1}</td><td><a href="#/bowler/${r.bowler_id}">${esc(r.last_name)}, ${esc(r.first_name)}</a> <span class="muted small">#${esc(r.gg_number ?? '')}</span></td><td>${esc(r.club || '')}</td>
+            <td class="num">${r.event1 ?? ''}</td><td class="num">${r.event2 ?? ''}</td><td class="num">${r.event3 ?? ''}</td><td class="num"><b>${r.total ?? ''}</b></td>
+            <td><input name="placing" value="${esc(r.placing)}" placeholder="—"></td><td><input name="award" value="${esc(r.award)}" placeholder="—"></td>
+            <td><button type="button" class="danger small del" title="Delete this score">×</button></td></tr>`).join('')}
+          </tbody></table></div>` : '<p class="muted">No scores yet for this year.</p>'}
+      </div>
+      ${t.bowled_without_scores.length ? `<div class="card"><h2>Bowled, no scores on record (${t.bowled_without_scores.length})</h2>
+        <p class="muted small">From the old membership sheet’s list of years.</p>
+        <p>${t.bowled_without_scores.map((b) => `<a href="#/bowler/${b.id}">${esc(fullName(b))}</a>`).join(' · ')}</p></div>` : ''}`;
+
+    $('#tf').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const body = Object.fromEntries(new FormData(e.target));
+      try { await api(`tournaments/${year}`, { method: 'PUT', body }); toast('Year saved'); } catch (err) { toast(err.message, true); }
+    });
+
+    // placing / award edit on blur
+    $$('tr[data-r]').forEach((tr) => {
+      const id = tr.dataset.r;
+      const r = t.results.find((x) => String(x.id) === id);
+      tr.querySelectorAll('input').forEach((inpEl) => inpEl.addEventListener('change', async () => {
+        r[inpEl.name] = inpEl.value;
+        try { await api(`results/${id}`, { method: 'PUT', body: r }); toast('Saved'); } catch (err) { toast(err.message, true); }
+      }));
+      tr.querySelector('.del').addEventListener('click', async () => {
+        if (!confirm(`Delete ${r.first_name} ${r.last_name}'s ${year} scores?`)) return;
+        try { await api(`results/${id}`, { method: 'DELETE' }); toast('Deleted'); render(); } catch (err) { toast(err.message, true); }
+      });
+    });
+
+    // unmatched
+    $$('tr[data-u]').forEach((tr) => {
+      const uid = tr.dataset.u;
+      const resolve = async (bid) => {
+        try { await api(`unmatched/${uid}/resolve`, { method: 'POST', body: { bowler_id: Number(bid) } }); toast('Score added to bowler'); render(); } catch (err) { toast(err.message, true); }
+      };
+      tr.querySelectorAll('.pick').forEach((btn) => btn.addEventListener('click', () => resolve(btn.dataset.b)));
+      tr.querySelector('.dismiss').addEventListener('click', async () => {
+        if (!confirm('Remove this score without assigning it?')) return;
+        try { await api(`unmatched/${uid}`, { method: 'DELETE' }); render(); } catch (err) { toast(err.message, true); }
+      });
+      let timer;
+      tr.querySelector('.find').addEventListener('input', (e) => {
+        clearTimeout(timer);
+        const q = e.target.value.trim();
+        const out = tr.querySelector('.found');
+        if (q.length < 2) { out.innerHTML = ''; return; }
+        timer = setTimeout(async () => {
+          const res = await api(`bowlers?q=${encodeURIComponent(q)}`);
+          out.innerHTML = res.bowlers.slice(0, 6).map((b) => `<button type="button" class="ghost small" data-b="${b.id}">${esc(fullName(b))} #${esc(b.gg_number ?? '?')}</button>`).join(' ') || '<span class="muted small">No match</span>';
+          out.querySelectorAll('button').forEach((btn) => btn.addEventListener('click', () => resolve(btn.dataset.b)));
+        }, 300);
+      });
+    });
+
+    const csvBtn = $('#csv');
+    if (csvBtn) csvBtn.addEventListener('click', () => downloadCsv(`gutter-gussie-${year}-scores.csv`,
+      [['GG#', 'Name', 'Club', 'Event 1', 'Event 2', 'Event 3', 'Total', 'Placing', 'Award'],
+        ...t.results.map((r) => [r.gg_number, `${r.first_name} ${r.last_name}`, r.club, r.event1, r.event2, r.event3, r.total, r.placing, r.award])]));
+
+    $('#standings').addEventListener('change', (e) => e.target.files[0] && previewStandings(year, e.target.files[0]));
+  }
+
+  // ---------- standings upload ----------
+  function loadSheetJs() {
+    if (window.XLSX) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
+      s.onload = resolve;
+      s.onerror = () => reject(new Error('Couldn’t load the spreadsheet reader. Check your internet connection.'));
+      document.head.appendChild(s);
+    });
+  }
+
+  function findCol(headers, patterns) {
+    const h = headers.map((x) => String(x || '').toLowerCase().replace(/[^a-z0-9#]/g, ''));
+    for (const p of patterns) { const i = h.findIndex((x) => p.test(x)); if (i >= 0) return i; }
+    return -1;
+  }
+
+  async function previewStandings(year, file) {
+    const box = $('#preview');
+    box.innerHTML = '<p class="muted">Reading the file…</p>';
+    try {
+      await loadSheetJs();
+      const wb = window.XLSX.read(await file.arrayBuffer(), { type: 'array' });
+      // use the sheet named for this year if there is one, otherwise the first sheet
+      const sheetName = wb.SheetNames.find((n) => n.trim() === String(year)) || wb.SheetNames[0];
+      const rows = window.XLSX.utils.sheet_to_json(wb.Sheets[sheetName], { header: 1, blankrows: false, raw: true });
+      const isHeader = (c) => /^(bowler\s*)?name$|^first(\s*name)?$|^last(\s*name)?$|^gg\s*#?$/i.test(String(c ?? '').trim());
+      let headerRow = rows.slice(0, 10).findIndex((r) => r.some(isHeader));
+      let headers = headerRow >= 0 ? rows[headerRow] : [];
+      let body = headerRow >= 0 ? rows.slice(headerRow + 1) : rows;
+      let col = {
+        name: findCol(headers, [/^name$/, /bowler/, /name/]), first: findCol(headers, [/^first/]), last: findCol(headers, [/^last/]),
+        gg: findCol(headers, [/^gg/, /gussie/]), e1: findCol(headers, [/event1/, /^e1$/, /game1|series1/]),
+        e2: findCol(headers, [/event2/, /^e2$/, /game2|series2/]), e3: findCol(headers, [/event3/, /^e3$/, /game3|series3/]),
+        total: findCol(headers, [/total/, /scratch/, /allevents/]),
+      };
+      if (headerRow < 0) { // no header row: assume Name, Event 1, Event 2, Event 3, Total (like the old Averages sheets)
+        col = { name: 0, first: -1, last: -1, gg: -1, e1: 1, e2: 2, e3: 3, total: 4 };
+      }
+      if (col.name < 0 && (col.first < 0 || col.last < 0)) throw new Error('Couldn’t find a Name column (or First and Last columns).');
+      const num = (v) => { const n = Number(String(v ?? '').replace(/,/g, '')); return v === '' || v == null || !Number.isFinite(n) ? null : Math.trunc(n); };
+      const items = body.map((r) => ({
+        name: col.name >= 0 ? String(r[col.name] ?? '').trim() : `${r[col.first] ?? ''} ${r[col.last] ?? ''}`.trim(),
+        gg: col.gg >= 0 ? num(r[col.gg]) : null,
+        event1: col.e1 >= 0 ? num(r[col.e1]) : null, event2: col.e2 >= 0 ? num(r[col.e2]) : null,
+        event3: col.e3 >= 0 ? num(r[col.e3]) : null, total: col.total >= 0 ? num(r[col.total]) : null,
+      })).filter((x) => x.name && !/^name$/i.test(x.name));
+      if (!items.length) throw new Error('No bowlers found in that file.');
+      const matches = await api('match', { method: 'POST', body: { year, names: items.map((x) => x.name), ggs: items.map((x) => x.gg) } });
+      items.forEach((x, i) => { x.match = matches[i].match; x.candidates = matches[i].candidates; x.by = matches[i].by; });
+      drawPreview(year, items, sheetName);
+    } catch (err) {
+      box.innerHTML = `<div class="note red">${esc(err.message)}</div>`;
+    }
+  }
+
+  function drawPreview(year, items, sheetName) {
+    const box = $('#preview');
+    const matched = items.filter((x) => x.match).length;
+    box.innerHTML = `
+      <h3 style="margin-top:16px">Check the matches · sheet “${esc(sheetName)}”</h3>
+      <p><span class="tag green">${matched} matched</span><span class="tag red">${items.length - matched} need a pick</span>
+        <span class="muted small">Rows left without a bowler are kept in “Scores without a bowler” so they aren’t lost.</span></p>
+      <div class="table-wrap"><table><thead><tr><th>Name in file</th><th class="num">E1</th><th class="num">E2</th><th class="num">E3</th><th class="num">Total</th><th>Bowler</th></tr></thead><tbody>
+      ${items.map((x, i) => `<tr><td>${esc(x.name)}${x.gg ? ` <span class="muted small">#${x.gg}</span>` : ''}</td>
+        <td class="num">${x.event1 ?? ''}</td><td class="num">${x.event2 ?? ''}</td><td class="num">${x.event3 ?? ''}</td><td class="num"><b>${x.total ?? ''}</b></td>
+        <td><select data-i="${i}">
+          <option value="">— Not matched —</option>
+          ${(x.match ? [x.match] : []).concat(x.candidates || []).map((c) => `<option value="${c.id}"${x.match && x.match.id === c.id ? ' selected' : ''}>${esc(fullName(c))} #${esc(c.gg_number ?? '?')} · ${esc(c.club || '')}${c.status === 'deceased' ? ' (deceased)' : ''}</option>`).join('')}
+        </select></td></tr>`).join('')}
+      </tbody></table></div>
+      <div class="row"><button type="button" id="savestandings">Save ${items.length} rows to ${year}</button><button type="button" class="ghost" id="cancelstandings">Cancel</button></div>`;
+    $$('select[data-i]', box).forEach((sel) => sel.addEventListener('change', () => {
+      const x = items[Number(sel.dataset.i)];
+      x.chosen = sel.value ? Number(sel.value) : null;
+    }));
+    $('#cancelstandings').addEventListener('click', () => { box.innerHTML = ''; $('#standings').value = ''; });
+    $('#savestandings').addEventListener('click', async (e) => {
+      e.target.disabled = true;
+      const rows = items.map((x) => {
+        const id = x.chosen !== undefined ? x.chosen : x.match && x.match.id;
+        const base = { event1: x.event1, event2: x.event2, event3: x.event3, total: x.total };
+        return id ? { bowler_id: id, ...base } : { name: x.name, candidates: (x.candidates || []).map((c) => c.id), ...base };
+      });
+      try {
+        const res = await api(`tournaments/${year}/results`, { method: 'POST', body: { rows } });
+        toast(`Saved ${res.saved} scores${res.parked ? `, ${res.parked} left to match` : ''}`);
+        render();
+      } catch (err) { toast(err.message, true); e.target.disabled = false; }
+    });
+  }
+
+  // ---------- 27-game average list ----------
+  async function averages() {
+    setNav('averages');
+    const list = await api('averages');
+    app.innerHTML = `
+      <div class="spread"><h1>27-Game Average List</h1><button type="button" class="ghost" id="csv">Download CSV</button></div>
+      <p class="muted small">Bowlers who bowled in the last six years. 3+ years bowled with scores: last three years’ scratch totals ÷ 27. Otherwise their USBC average.</p>
+      <div class="search" style="grid-template-columns:2fr 1fr 1fr">
+        <input id="aq" placeholder="Filter by name or GG#">
+        <select id="aclub">${clubOptions('', 'All clubs')}</select>
+        <select id="amethod"><option value="">All</option><option value="27-game">27-game</option><option value="USBC">USBC</option><option value="missing">USBC average needed</option></select>
+      </div>
+      <p class="muted small" id="acount"></p>
+      <div class="table-wrap"><table><thead><tr><th class="num">GG#</th><th>Name</th><th>Club</th><th class="num">Years bowled</th><th class="num">Last bowled</th><th class="num">Average</th><th>From</th></tr></thead><tbody id="abody"></tbody></table></div>`;
+    const clubName = (id) => (clubsCache.find((c) => String(c.id) === String(id)) || {}).name;
+    const filtered = () => {
+      const q = $('#aq').value.trim().toLowerCase();
+      const club = clubName($('#aclub').value);
+      const m = $('#amethod').value;
+      return list.filter((r) => (!q || r.name.toLowerCase().includes(q) || String(r.gg_number) === q)
+        && (!club || r.club === club)
+        && (!m || (m === 'missing' ? r.value == null : r.method === m)));
+    };
+    const draw = () => {
+      const rows = filtered();
+      $('#acount').textContent = `${rows.length} bowlers`;
+      $('#abody').innerHTML = rows.map((r) => `<tr><td class="num">${esc(r.gg_number ?? '')}</td><td><a href="#/bowler/${r.id}">${esc(r.name)}</a></td><td>${esc(r.club || '')}</td>
+        <td class="num">${r.years_bowled}</td><td class="num">${r.last_year ?? ''}</td><td class="num"><b>${r.value ?? '—'}</b></td>
+        <td><span class="tag ${r.method === '27-game' ? 'green' : r.value == null ? 'red' : 'gold'}">${r.value == null ? 'USBC needed' : esc(r.method)}</span> <span class="muted small">${esc(r.method === '27-game' ? r.note : '')}</span></td></tr>`).join('');
+    };
+    ['#aq', '#aclub', '#amethod'].forEach((s) => $(s).addEventListener('input', draw));
+    draw();
+    $('#csv').addEventListener('click', () => downloadCsv('gutter-gussie-27-game-averages.csv',
+      [['GG#', 'Name', 'Club', 'Years bowled', 'Last bowled', 'Average', 'From', 'Years used / note'],
+        ...filtered().map((r) => [r.gg_number, r.name, r.club, r.years_bowled, r.last_year, r.value, r.method, r.note])]));
+  }
+
+  function downloadCsv(filename, rows) {
+    const cell = (v) => { const s = String(v ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+    const blob = new Blob([rows.map((r) => r.map(cell).join(',')).join('\r\n')], { type: 'text/csv' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  render();
+})();
