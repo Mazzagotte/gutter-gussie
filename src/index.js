@@ -85,6 +85,15 @@ async function route(request, env, url) {
     }
   }
 
+  if (a === 'cleanup') {
+    if (b === 'summary' && method === 'GET') return json(await cleanupSummary(db));
+    if (b === 'next' && method === 'GET') return json(await cleanupNext(db, url.searchParams));
+    if (b === 'next-gg' && method === 'GET') return json(await nextFreeGg(db));
+    if (b === 'not-duplicates' && method === 'POST') return json(await markNotDuplicates(db, await body(request)));
+  }
+  if (a === 'merge' && method === 'POST') return json(await mergeBowlers(db, await body(request)));
+  if (a === 'unmatched' && b && c === 'new-bowler' && method === 'POST') return json(await unmatchedToNewBowler(db, toId(b), await body(request)));
+
   if (a === 'match' && method === 'POST') return json(await matchNames(db, await body(request)));
   if (a === 'averages' && method === 'GET') return json(await averagesList(db));
   if (a === 'setup' && b === 'seed' && method === 'POST') return json(await seed(db, await body(request)));
@@ -564,4 +573,210 @@ async function seed(db, data) {
   }
   await db.batch(stmts);
   return { inserted: rows.length };
+}
+
+// ---------- cleanup queues ----------
+// Four queues, each served one item at a time in a fixed order. `after` is the cursor of the
+// last item shown, so Skip moves on without fixing anything.
+
+const DUP_KEY = "lower(trim(first_name)) || '|' || lower(trim(last_name)) || '|' || ifnull(club_id, '')";
+
+async function openDuplicateGroups(db) {
+  const [groups, dismissed] = await db.batch([
+    db.prepare(
+      `SELECT ${DUP_KEY} AS k, group_concat(id) AS ids FROM bowlers
+       WHERE trim(first_name) <> '' AND trim(last_name) <> ''
+       GROUP BY k HAVING count(*) > 1 ORDER BY k`
+    ),
+    db.prepare('SELECT bowler_a, bowler_b FROM not_duplicates'),
+  ]);
+  const no = new Set(dismissed.results.map((r) => `${r.bowler_a}-${r.bowler_b}`));
+  return groups.results.filter((g) => {
+    const ids = g.ids.split(',').map(Number).sort((x, y) => x - y);
+    for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) if (!no.has(`${ids[i]}-${ids[j]}`)) return true;
+    return false;
+  }).map((g) => ({ key: g.k, ids: g.ids.split(',').map(Number) }));
+}
+
+async function cleanupSummary(db) {
+  const r = await db.batch([
+    db.prepare('SELECT count(DISTINCT gg_number) AS n FROM bowlers WHERE gg_conflict = 1'),
+    db.prepare("SELECT count(*) AS n FROM bowlers WHERE review_note <> ''"),
+    db.prepare('SELECT count(*) AS n FROM unmatched_results'),
+  ]);
+  const dups = await openDuplicateGroups(db);
+  return { conflict: r[0].results[0].n, review: r[1].results[0].n, unmatched: r[2].results[0].n, dups: dups.length };
+}
+
+// Card details for showing bowlers side by side.
+async function bowlerCards(db, ids) {
+  if (!ids.length) return [];
+  const marks = ids.map(() => '?').join(',');
+  const { results } = await db.prepare(
+    `SELECT b.id, b.gg_number, b.first_name, b.last_name, b.previous_names, b.qualified_date, b.original_member,
+            b.status, b.status_note, b.notes, b.review_note, b.usbc_number, b.city, b.legacy_years_bowled, c.name AS club,
+            (SELECT group_concat(year) FROM (SELECT year FROM bowler_years y WHERE y.bowler_id = b.id ORDER BY year)) AS years,
+            (SELECT count(*) FROM results r WHERE r.bowler_id = b.id) AS scores
+     FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id WHERE b.id IN (${marks}) ORDER BY b.id`
+  ).bind(...ids).all();
+  return results.map((r) => ({ ...r, years: r.years ? r.years.split(',').map(Number) : [] }));
+}
+
+const dateNum = (d) => {
+  const m = String(d || '').match(/^(\d{4})(?:-(\d{2})-(\d{2}))?/);
+  return m ? Number(m[1]) + ((Number(m[2] || 7) - 1) * 30.4 + Number(m[3] || 1)) / 365 : null;
+};
+
+async function cleanupNext(db, params) {
+  const type = params.get('type');
+  const after = params.get('after') || '';
+
+  if (type === 'conflict') {
+    const row = await db.prepare(
+      'SELECT gg_number FROM bowlers WHERE gg_conflict = 1 AND gg_number > ? ORDER BY gg_number LIMIT 1'
+    ).bind(Number(after) || 0).first();
+    const left = await db.prepare('SELECT count(DISTINCT gg_number) AS n FROM bowlers WHERE gg_conflict = 1').first();
+    if (!row) return { done: true, left: left.n };
+    const gg = row.gg_number;
+    const ids = (await db.prepare('SELECT id FROM bowlers WHERE gg_number = ?').bind(gg).all()).results.map((x) => x.id);
+    const people = await bowlerCards(db, ids);
+    // Numbers were handed out in order, so the neighbours' qualified dates hint at who really owns this one.
+    const { results: near } = await db.prepare(
+      `SELECT gg_number, first_name, last_name, qualified_date FROM bowlers
+       WHERE gg_number BETWEEN ? AND ? AND gg_number <> ? AND gg_conflict = 0 ORDER BY gg_number`
+    ).bind(gg - 3, gg + 3, gg).all();
+    const nearDates = near.map((n) => dateNum(n.qualified_date)).filter((x) => x != null);
+    let likely = null;
+    if (nearDates.length >= 2) {
+      const mid = nearDates.reduce((s, x) => s + x, 0) / nearDates.length;
+      const scored = people.map((p) => ({ id: p.id, d: dateNum(p.qualified_date) })).filter((p) => p.d != null)
+        .map((p) => ({ ...p, off: Math.abs(p.d - mid) })).sort((x, y) => x.off - y.off);
+      // only suggest when one clearly fits and another clearly doesn't
+      if (scored.length >= 2 && scored[0].off < 1 && scored[1].off - scored[0].off > 0.5) likely = scored[0].id;
+    }
+    return { type, cursor: gg, gg_number: gg, people, nearby: near, likely_owner: likely, left: left.n, next_free: (await nextFreeGg(db)).gg_number };
+  }
+
+  if (type === 'dups') {
+    const groups = await openDuplicateGroups(db);
+    const g = groups.find((x) => x.key > after);
+    if (!g) return { done: true, left: groups.length };
+    return { type, cursor: g.key, people: await bowlerCards(db, g.ids), left: groups.length };
+  }
+
+  if (type === 'review') {
+    const row = await db.prepare("SELECT id FROM bowlers WHERE review_note <> '' AND id > ? ORDER BY id LIMIT 1").bind(Number(after) || 0).first();
+    const left = await db.prepare("SELECT count(*) AS n FROM bowlers WHERE review_note <> ''").first();
+    return row ? { type, cursor: row.id, id: row.id, left: left.n } : { done: true, left: left.n };
+  }
+
+  if (type === 'unmatched') {
+    const u = await db.prepare('SELECT * FROM unmatched_results WHERE id > ? ORDER BY id LIMIT 1').bind(Number(after) || 0).first();
+    const left = await db.prepare('SELECT count(*) AS n FROM unmatched_results').first();
+    if (!u) return { done: true, left: left.n };
+    let ids = JSON.parse(u.candidates || '[]');
+    // also look again by last name, in case new bowlers were added since the upload
+    const last = norm(u.name).split(' ').pop();
+    if (last) {
+      const { results } = await db.prepare('SELECT id FROM bowlers WHERE last_name LIKE ? OR previous_names LIKE ? LIMIT 15')
+        .bind(`%${last}%`, `%${last}%`).all();
+      ids = [...new Set([...ids, ...results.map((r) => r.id)])];
+    }
+    const people = await bowlerCards(db, ids.slice(0, 15));
+    const first = norm(u.name).split(' ')[0];
+    // best guesses first: same first name, then bowled that year
+    people.sort((x, y) => (firstForms(y.first_name).has(first) - firstForms(x.first_name).has(first))
+      || (y.years.includes(u.year) - x.years.includes(u.year)));
+    return { type, cursor: u.id, item: u, people, left: left.n };
+  }
+
+  throw new HttpError(400, 'Unknown cleanup queue.');
+}
+
+async function nextFreeGg(db) {
+  const r = await db.prepare('SELECT max(gg_number) AS m FROM bowlers').first();
+  return { gg_number: (r.m || 0) + 1 };
+}
+
+async function markNotDuplicates(db, data) {
+  const ids = [...new Set((data.ids || []).map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort((x, y) => x - y);
+  if (ids.length < 2) throw new HttpError(400, 'Pick at least two bowlers.');
+  const stmts = [];
+  for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) {
+    stmts.push(db.prepare('INSERT OR IGNORE INTO not_duplicates (bowler_a, bowler_b) VALUES (?, ?)').bind(ids[i], ids[j]));
+  }
+  await db.batch(stmts);
+  return { ok: true };
+}
+
+// Combine two records for the same person. `keep` stays; `remove` is folded into it and deleted.
+// Blank fields on the kept record are filled from the other; years and scores are combined
+// (where both have scores for the same year, the kept record's scores win).
+async function mergeBowlers(db, data) {
+  const keep = toId(data.keep), remove = toId(data.remove);
+  if (keep === remove) throw new HttpError(400, 'Pick two different bowlers.');
+  const [kr, rr] = await db.batch([
+    db.prepare('SELECT * FROM bowlers WHERE id = ?').bind(keep),
+    db.prepare('SELECT * FROM bowlers WHERE id = ?').bind(remove),
+  ]);
+  const k = kr.results[0], r = rr.results[0];
+  if (!k || !r) throw new HttpError(404, 'Bowler not found.');
+
+  const set = {};
+  for (const [field, type] of Object.entries(BOWLER_FIELDS)) {
+    if (['notes', 'review_note', 'previous_names', 'legacy_years_bowled', 'games_200', 'original_member'].includes(field)) continue;
+    const empty = type === 'text' ? !String(k[field] ?? '').trim() : k[field] == null;
+    if (empty && r[field] != null && String(r[field]).trim() !== '') set[field] = r[field];
+  }
+  const names = [...String(k.previous_names || '').split(','), ...String(r.previous_names || '').split(','),
+    r.last_name !== k.last_name ? r.last_name : ''].map((s) => s.trim()).filter((s) => s && s !== k.last_name);
+  set.previous_names = [...new Set(names)].join(', ');
+  const joinText = (a, b) => [a, b].map((s) => String(s || '').trim()).filter(Boolean).join('; ');
+  set.notes = joinText(k.notes, r.notes);
+  if (r.gg_number != null && k.gg_number != null && r.gg_number !== k.gg_number) {
+    set.notes = joinText(set.notes, `Merged with a record that had GG# ${r.gg_number}`);
+  }
+  set.review_note = String(k.review_note || '').trim();
+  const leg = [k.legacy_years_bowled, r.legacy_years_bowled].filter((x) => x != null);
+  set.legacy_years_bowled = leg.length ? Math.max(...leg) : null;
+  set.games_200 = Math.max(k.games_200 || 0, r.games_200 || 0);
+  set.original_member = k.original_member || r.original_member ? 1 : 0;
+
+  const keys = Object.keys(set);
+  await db.batch([
+    db.prepare(`UPDATE bowlers SET ${keys.map((x) => `${x} = ?`).join(', ')}, updated_at = datetime('now') WHERE id = ?`)
+      .bind(...keys.map((x) => set[x]), keep),
+    db.prepare('INSERT OR IGNORE INTO bowler_years (bowler_id, year, uncertain) SELECT ?, year, uncertain FROM bowler_years WHERE bowler_id = ?').bind(keep, remove),
+    db.prepare('UPDATE OR IGNORE results SET bowler_id = ? WHERE bowler_id = ?').bind(keep, remove),
+    db.prepare('DELETE FROM results WHERE bowler_id = ?').bind(remove),
+    db.prepare('DELETE FROM bowler_years WHERE bowler_id = ?').bind(remove),
+    db.prepare('DELETE FROM not_duplicates WHERE bowler_a = ? OR bowler_b = ?').bind(remove, remove),
+    db.prepare('DELETE FROM bowlers WHERE id = ?').bind(remove),
+  ]);
+  // point any waiting unmatched scores at the kept record instead
+  const { results: waiting } = await db.prepare('SELECT id, candidates FROM unmatched_results WHERE candidates LIKE ?').bind(`%${remove}%`).all();
+  const fix = waiting.map((u) => {
+    const c = JSON.parse(u.candidates || '[]').map((x) => (x === remove ? keep : x));
+    return db.prepare('UPDATE unmatched_results SET candidates = ? WHERE id = ?').bind(JSON.stringify([...new Set(c)]), u.id);
+  });
+  if (fix.length) await db.batch(fix);
+  await refreshConflicts(db);
+  return getBowler(db, keep);
+}
+
+// A score whose bowler isn't in the records yet: create her and attach the score.
+async function unmatchedToNewBowler(db, id, data) {
+  const u = await db.prepare('SELECT * FROM unmatched_results WHERE id = ?').bind(id).first();
+  if (!u) throw new HttpError(404, 'Already handled.');
+  const words = String(u.name).trim().split(/\s+/);
+  const fields = {
+    first_name: String(data.first_name ?? words[0] ?? '').trim(),
+    last_name: String(data.last_name ?? words.slice(1).join(' ')).trim(),
+    gg_number: intOrNull(data.gg_number),
+    club_id: intOrNull(data.club_id),
+    status: 'active',
+  };
+  const created = await saveBowler(db, null, fields);
+  await resolveUnmatched(db, id, { bowler_id: created.bowler.id });
+  return { bowler_id: created.bowler.id };
 }

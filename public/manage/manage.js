@@ -57,16 +57,18 @@
   // ---------- router ----------
   async function render() {
     const hash = location.hash.replace(/^#\/?/, '');
-    const [view, arg] = hash.split('/');
+    const path = hash.split('?')[0];
+    const [view, arg] = path.split('/');
     const query = new URLSearchParams(hash.includes('?') ? hash.slice(hash.indexOf('?') + 1) : '');
     try {
       await getClubs();
       if (!view) await home();
-      else if (view.startsWith('bowlers')) await bowlers(query);
-      else if (view === 'bowler') await bowler(arg);
+      else if (view === 'bowlers') await bowlers(query);
+      else if (view === 'bowler') await bowler(arg, query);
+      else if (view === 'cleanup') await (arg ? cleanupQueue(arg, query) : cleanupHome());
       else if (view === 'tournaments') await tournaments();
       else if (view === 'tournament') await tournament(Number(arg));
-      else if (view.startsWith('averages')) await averages();
+      else if (view === 'averages') await averages();
       else app.innerHTML = '<p>Page not found. <a href="#/">Back to overview</a></p>';
     } catch (err) {
       app.innerHTML = `<div class="note red">${esc(err.message)}</div>`;
@@ -86,9 +88,9 @@
       <div class="cards">
         <a class="stat" href="#/bowlers"><b>${fmtNum(s.bowlers)}</b>Bowlers on record</a>
         ${s.latest_year ? `<a class="stat" href="#/tournament/${s.latest_year}"><b>${fmtNum(s.bowled_latest_year)}</b>Bowled in ${s.latest_year}</a>` : ''}
-        <a class="stat ${s.gg_conflicts ? 'warn' : ''}" href="#/bowlers?flag=conflict"><b>${fmtNum(s.gg_conflicts)}</b>Share a GG# with someone else</a>
-        <a class="stat ${s.needs_review ? 'warn' : ''}" href="#/bowlers?flag=review"><b>${fmtNum(s.needs_review)}</b>Records to check</a>
-        <a class="stat ${s.unmatched_results ? 'warn' : ''}" href="#/tournaments"><b>${fmtNum(s.unmatched_results)}</b>Tournament scores without a bowler</a>
+        <a class="stat ${s.gg_conflicts ? 'warn' : ''}" href="#/cleanup/conflict"><b>${fmtNum(s.gg_conflicts)}</b>Share a GG# with someone else</a>
+        <a class="stat ${s.needs_review ? 'warn' : ''}" href="#/cleanup/review"><b>${fmtNum(s.needs_review)}</b>Records to check</a>
+        <a class="stat ${s.unmatched_results ? 'warn' : ''}" href="#/cleanup/unmatched"><b>${fmtNum(s.unmatched_results)}</b>Tournament scores without a bowler</a>
       </div>
       <div class="card">
         <h2>Find a bowler</h2>
@@ -245,9 +247,10 @@
   }
 
   // ---------- one bowler ----------
-  async function bowler(id) {
+  async function bowler(id, query = new URLSearchParams()) {
     setNav('bowlers');
     const isNew = id === 'new';
+    const inQueue = !isNew && query.get('queue') === 'review';
     const data = isNew
       ? { bowler: { status: 'active', games_200: 0 }, years: [], results: [], same_gg: [], average: null }
       : await api(`bowlers/${id}`);
@@ -258,14 +261,17 @@
         <input id="f-${name}" name="${name}" value="${esc(b[name] ?? '')}" ${opts.type ? `type="${opts.type}"` : ''} ${opts.ph ? `placeholder="${esc(opts.ph)}"` : ''}></div>`;
     const avg = data.average;
 
+    const queueLeft = inQueue ? (await api('cleanup/summary')).review : 0;
     app.innerHTML = `
-      <p><a href="javascript:history.back()">← Back</a></p>
+      ${inQueue ? `<div class="queuebar"><span><b>Records to check</b> · ${fmtNum(queueLeft)} left</span>
+        <span class="row"><a class="btn ghost small" href="#/cleanup">Stop</a><button type="button" class="ghost small" id="q-skip">Skip →</button></span></div>`
+        : '<p><a href="javascript:history.back()">← Back</a></p>'}
       <div class="spread">
         <h1>${isNew ? 'Add a bowler' : esc(fullName(b))}${b.gg_number ? ` <span class="muted">#${esc(b.gg_number)}</span>` : ''}</h1>
         <div class="row">${statusTag(b.status)}${b.original_member ? '<span class="tag gold">Original Member</span>' : ''}</div>
       </div>
       ${data.same_gg.length ? `<div class="note red">GG# ${esc(b.gg_number)} is also on: ${data.same_gg.map((o) => `<a href="#/bowler/${o.id}">${esc(fullName(o))}</a> (${esc(o.club || 'no club')})`).join(', ')}. One of them needs a different number.</div>` : ''}
-      ${b.review_note ? `<div class="note"><b>To check:</b> ${esc(b.review_note)} <button type="button" class="small ghost" id="clear-review" style="margin-left:8px">Mark as checked</button></div>` : ''}
+      ${b.review_note ? `<div class="note"><b>To check:</b> ${esc(b.review_note)}${inQueue ? '' : ' <button type="button" class="small ghost" id="clear-review" style="margin-left:8px">Mark as checked</button>'}</div>` : ''}
       <form id="bf">
         <div class="two">
           <div>
@@ -313,12 +319,17 @@
             </div>
           </div>
         </div>
-        <div class="row" style="margin-bottom:24px"><button>${isNew ? 'Add bowler' : 'Save changes'}</button><span class="muted small" id="saved"></span></div>
+        <div class="row" style="margin-bottom:24px"><button>${isNew ? 'Add bowler' : inQueue ? 'Save, mark as checked & next →' : 'Save changes'}</button><span class="muted small" id="saved"></span></div>
       </form>
       ${isNew ? '' : `<div class="card"><h2>Tournament scores</h2>
         ${data.results.length ? `<div class="table-wrap"><table><thead><tr><th>Year</th><th class="num">Event 1</th><th class="num">Event 2</th><th class="num">Event 3</th><th class="num">Total</th><th>Placing</th><th>Award</th></tr></thead><tbody>
           ${data.results.map((r) => `<tr><td><a href="#/tournament/${r.year}">${r.year}</a></td><td class="num">${r.event1 ?? ''}</td><td class="num">${r.event2 ?? ''}</td><td class="num">${r.event3 ?? ''}</td><td class="num"><b>${r.total ?? ''}</b></td><td>${esc(r.placing)}</td><td>${esc(r.award)}</td></tr>`).join('')}
           </tbody></table></div>` : '<p class="muted">No scores on record yet. Scores are added from a tournament year’s standings.</p>'}
+      </div>
+      <div class="card"><h2>Same person as another record?</h2>
+        <p class="muted small">Find the other record and merge it into this one. Years bowled and scores are combined, blank fields here are filled from the other record, and the other record is removed.</p>
+        <div class="row"><input id="mergefind" placeholder="Search name or GG#" style="max-width:320px"></div>
+        <div id="mergefound" style="margin-top:10px"></div>
       </div>`}`;
 
     const drawYears = () => {
@@ -347,16 +358,236 @@
         payload[el.name] = el.type === 'checkbox' ? el.checked : el.value;
       }
       payload.years = years;
+      if (inQueue) payload.review_note = '';
       try {
         const saved = await api(isNew ? 'bowlers' : `bowlers/${id}`, { method: isNew ? 'POST' : 'PUT', body: payload });
-        toast('Saved');
+        toast(inQueue ? 'Saved and marked as checked' : 'Saved');
         if (isNew) location.hash = `#/bowler/${saved.bowler.id}`;
+        else if (inQueue) await nextReview(id);
         else render();
       } catch (err) { toast(err.message, true); }
     });
+    if (inQueue) $('#q-skip').addEventListener('click', () => nextReview(id));
+
+    const mf = $('#mergefind');
+    if (mf) {
+      let timer;
+      mf.addEventListener('input', () => {
+        clearTimeout(timer);
+        const q = mf.value.trim();
+        if (q.length < 2) { $('#mergefound').innerHTML = ''; return; }
+        timer = setTimeout(async () => {
+          const res = await api(`bowlers?q=${encodeURIComponent(q)}`);
+          const others = res.bowlers.filter((o) => String(o.id) !== String(id)).slice(0, 8);
+          $('#mergefound').innerHTML = others.map((o) => `<div class="row" style="margin-bottom:6px">
+              <button type="button" class="ghost small" data-m="${o.id}">Merge into this record</button>
+              <a href="#/bowler/${o.id}">${esc(fullName(o))}</a><span class="muted small">#${esc(o.gg_number ?? '?')} · ${esc(o.club || 'no club')} · ${o.years_bowled || 0} yrs${o.last_year ? ', last ' + o.last_year : ''}</span></div>`).join('')
+            || '<span class="muted small">No other records match.</span>';
+          $$('#mergefound [data-m]').forEach((btn) => btn.addEventListener('click', async () => {
+            const other = others.find((o) => String(o.id) === btn.dataset.m);
+            if (!confirm(`Merge ${fullName(other)} (#${other.gg_number ?? '?'}) into ${fullName(b)} (#${b.gg_number ?? '?'})?\n\nThe other record will be removed. This can't be undone.`)) return;
+            try { await api('merge', { method: 'POST', body: { keep: Number(id), remove: other.id } }); toast('Records merged'); render(); } catch (err) { toast(err.message, true); }
+          }));
+        }, 300);
+      });
+    }
     const clear = $('#clear-review');
     if (clear) clear.addEventListener('click', async () => {
       try { await api(`bowlers/${id}`, { method: 'PUT', body: { review_note: '' } }); toast('Marked as checked'); render(); } catch (err) { toast(err.message, true); }
+    });
+  }
+
+  // ---------- cleanup queues ----------
+  const QUEUES = {
+    conflict: { title: 'Shared GG#s', unit: 'numbers', blurb: 'Two people with the same Gutter Gussie number. Decide who owns it and give the other her correct number, or merge them if they’re the same person.' },
+    dups: { title: 'Possible duplicates', unit: 'groups', blurb: 'Records with the same name in the same club. Merge them if they’re one person, or mark them as different people.' },
+    review: { title: 'Records to check', unit: 'records', blurb: 'Things the import couldn’t settle, like a “?” next to a year or an odd date. Fix the record, then save and move on.' },
+    unmatched: { title: 'Scores without a bowler', unit: 'scores', blurb: 'Tournament scores whose name didn’t match exactly one bowler. Pick who it is, or add her as a new bowler.' },
+  };
+
+  async function cleanupHome() {
+    setNav('cleanup');
+    const c = await api('cleanup/summary');
+    app.innerHTML = `
+      <h1>Cleanup</h1>
+      <p class="muted">Work through one problem at a time. Each fix saves right away; <b>Skip</b> leaves it for later.</p>
+      <div class="queues">${Object.entries(QUEUES).map(([k, q]) => `
+        <div class="card queue">
+          <div class="spread" style="margin-bottom:6px"><h2 style="margin:0">${q.title}</h2><b class="qcount ${c[k] ? 'warn' : 'ok'}">${fmtNum(c[k])}</b></div>
+          <p class="muted small">${q.blurb}</p>
+          ${c[k] ? `<a class="btn" href="#/cleanup/${k}">Start</a>` : '<span class="tag green">All done</span>'}
+        </div>`).join('')}</div>`;
+  }
+
+  // move to the next item after `after`; uses replaceState so Back returns to the Cleanup page, not every item
+  function goQueue(type, after) {
+    history.replaceState(null, '', `#/cleanup/${type}${after !== '' && after != null ? `?after=${encodeURIComponent(after)}` : ''}`);
+    render();
+  }
+  async function nextReview(afterId) { goQueue('review', afterId); }
+
+  function queueBar(type, left, cursor) {
+    return `<div class="queuebar"><span><b>${QUEUES[type].title}</b> · ${fmtNum(left)} ${QUEUES[type].unit} left</span>
+      <span class="row"><a class="btn ghost small" href="#/cleanup">Stop</a>${cursor !== undefined ? '<button type="button" class="ghost small" id="q-skip">Skip →</button>' : ''}</span></div>`;
+  }
+
+  function queueDone(type, data, after) {
+    app.innerHTML = `${queueBar(type, data.left)}
+      <div class="card center-card">
+        ${data.left ? `<h2>End of the list</h2><p>${fmtNum(data.left)} skipped ${QUEUES[type].unit} still need a look.</p>
+          <div class="row" style="justify-content:center"><button type="button" id="again">Go through the skipped ones</button><a class="btn ghost" href="#/cleanup">Back to Cleanup</a></div>`
+        : `<h2>All done ✳</h2><p>Nothing left in ${QUEUES[type].title.toLowerCase()}.</p><a class="btn" href="#/cleanup">Back to Cleanup</a>`}
+      </div>`;
+    const again = $('#again');
+    if (again) again.addEventListener('click', () => goQueue(type, ''));
+  }
+
+  function yearsSummary(p) {
+    const n = Math.max(p.years.length, p.legacy_years_bowled || 0);
+    if (!n) return 'No years bowled listed';
+    const range = p.years.length ? ` (${p.years[0]}${p.years.length > 1 ? '–' + p.years[p.years.length - 1] : ''})` : '';
+    return `${n} year${n === 1 ? '' : 's'} bowled${range}`;
+  }
+
+  function personCard(p, extra = '') {
+    return `<div class="person" data-p="${p.id}">
+      <h3><a href="#/bowler/${p.id}" target="_blank" rel="noopener">${esc(fullName(p))}</a></h3>
+      <dl>
+        <dt>GG#</dt><dd>${esc(p.gg_number ?? '—')}</dd>
+        <dt>Club</dt><dd>${esc(p.club || '—')}</dd>
+        <dt>Qualified</dt><dd>${esc(p.qualified_date || '—')}${p.original_member ? ' <span class="tag gold">OM</span>' : ''}</dd>
+        <dt>Status</dt><dd>${p.status ? esc(STATUS_LABEL[p.status]) : '—'}${p.status_note ? ` <span class="muted small">${esc(p.status_note)}</span>` : ''}</dd>
+        <dt>Bowled</dt><dd>${esc(yearsSummary(p))}${p.scores ? ` · ${p.scores} with scores` : ''}</dd>
+        ${p.previous_names ? `<dt>Prev. names</dt><dd>${esc(p.previous_names)}</dd>` : ''}
+        ${p.notes ? `<dt>Notes</dt><dd class="small">${esc(p.notes)}</dd>` : ''}
+      </dl>${extra}</div>`;
+  }
+
+  async function cleanupQueue(type, query) {
+    setNav('cleanup');
+    if (!QUEUES[type]) { app.innerHTML = '<p>Unknown list. <a href="#/cleanup">Back to Cleanup</a></p>'; return; }
+    const after = query.get('after') || '';
+    const data = await api(`cleanup/next?type=${type}&after=${encodeURIComponent(after)}`);
+    if (data.done) return queueDone(type, data, after);
+    if (type === 'review') { history.replaceState(null, '', `#/bowler/${data.id}?queue=review`); return render(); }
+    if (type === 'conflict') return conflictView(data);
+    if (type === 'dups') return dupsView(data);
+    if (type === 'unmatched') return unmatchedView(data);
+  }
+
+  async function mergeInto(keep, others, label) {
+    if (!confirm(`${label}\n\nThe other record${others.length > 1 ? 's' : ''} will be removed. This can't be undone.`)) return false;
+    try {
+      for (const o of others) await api('merge', { method: 'POST', body: { keep: keep.id, remove: o.id } });
+      toast('Records merged');
+      return true;
+    } catch (err) { toast(err.message, true); return false; }
+  }
+
+  function conflictView(d) {
+    const people = d.people;
+    app.innerHTML = `${queueBar('conflict', d.left, d.cursor)}
+      <h1>GG# ${esc(d.gg_number)} is on ${people.length} records</h1>
+      ${d.nearby.length ? `<p class="muted small">Numbers were given out in order. Nearby numbers: ${d.nearby.map((n) => `#${n.gg_number} ${esc(n.first_name)} ${esc(n.last_name)} (${esc(n.qualified_date || 'no date')})`).join(' · ')}</p>` : ''}
+      ${d.likely_owner ? `<div class="note">Going by the nearby numbers, <b>${esc(fullName(people.find((p) => p.id === d.likely_owner)))}</b>’s qualified date fits #${esc(d.gg_number)}. The other probably has a different number on her paperwork.</div>` : ''}
+      <div class="people">${people.map((p) => personCard(p, `
+        ${p.id === d.likely_owner ? '<span class="tag green">Likely owner</span>' : ''}
+        <div class="field" style="margin-top:12px"><label>Her correct GG#</label>
+          <div class="row"><input type="number" class="ggin" value="${esc(p.gg_number ?? '')}" style="max-width:130px">
+          <button type="button" class="ghost small usenext">Next unused (#${esc(d.next_free)})</button></div></div>
+        <div class="row"><button type="button" class="small savegg">Save number</button>
+          <button type="button" class="ghost small mergehere">Same person: merge into this one</button></div>`)).join('')}
+      </div>
+      <p class="muted small">Change the number on whoever doesn’t own #${esc(d.gg_number)}. Once no one else shares it, the next one comes up.</p>`;
+    $('#q-skip').addEventListener('click', () => goQueue('conflict', d.cursor));
+    $$('.person').forEach((card) => {
+      const p = people.find((x) => String(x.id) === card.dataset.p);
+      const inp = card.querySelector('.ggin');
+      card.querySelector('.usenext').addEventListener('click', () => { inp.value = d.next_free; inp.focus(); });
+      card.querySelector('.savegg').addEventListener('click', async () => {
+        const v = inp.value.trim();
+        if (!/^\d+$/.test(v)) return toast('Enter a GG# (numbers only)', true);
+        try {
+          const clash = (await api(`bowlers?q=${v}`)).bowlers.filter((x) => String(x.gg_number) === v && x.id !== p.id);
+          if (Number(v) !== d.gg_number && clash.length && !confirm(`#${v} already belongs to ${clash.map(fullName).join(', ')}. Use it anyway?`)) return;
+          await api(`bowlers/${p.id}`, { method: 'PUT', body: { gg_number: v } });
+          toast(`${fullName(p)} is now #${v}`);
+          goQueue('conflict', d.cursor - 1); // show this number again if it's still shared, otherwise the next one
+        } catch (err) { toast(err.message, true); }
+      });
+      card.querySelector('.mergehere').addEventListener('click', async () => {
+        const others = people.filter((x) => x.id !== p.id);
+        if (await mergeInto(p, others, `Merge ${others.map(fullName).join(', ')} into ${fullName(p)}?`)) goQueue('conflict', d.cursor - 1);
+      });
+    });
+  }
+
+  function dupsView(d) {
+    const people = d.people;
+    app.innerHTML = `${queueBar('dups', d.left, d.cursor)}
+      <h1>Same person?</h1>
+      <p class="muted">${people.length} records named <b>${esc(fullName(people[0]))}</b> in ${esc(people[0].club || 'no club')}.</p>
+      <div class="people">${people.map((p) => personCard(p, `<div class="row" style="margin-top:12px"><button type="button" class="small keep">Keep this one, merge the other${people.length > 2 ? 's' : ''} into it</button></div>`)).join('')}</div>
+      <div class="row"><button type="button" class="ghost" id="different">They’re different people</button></div>`;
+    $('#q-skip').addEventListener('click', () => goQueue('dups', d.cursor));
+    $('#different').addEventListener('click', async () => {
+      try { await api('cleanup/not-duplicates', { method: 'POST', body: { ids: people.map((p) => p.id) } }); toast('Marked as different people'); goQueue('dups', d.cursor); } catch (err) { toast(err.message, true); }
+    });
+    $$('.person').forEach((card) => card.querySelector('.keep').addEventListener('click', async () => {
+      const keep = people.find((x) => String(x.id) === card.dataset.p);
+      const others = people.filter((x) => x.id !== keep.id);
+      if (await mergeInto(keep, others, `Keep ${fullName(keep)} #${keep.gg_number ?? '?'} and merge ${others.length} other record${others.length > 1 ? 's' : ''} into it?`)) goQueue('dups', d.cursor);
+    }));
+  }
+
+  function unmatchedView(d) {
+    const u = d.item;
+    const words = u.name.split(/\s+/);
+    app.innerHTML = `${queueBar('unmatched', d.left, d.cursor)}
+      <h1>Who is “${esc(u.name)}”?</h1>
+      <p><a href="#/tournament/${u.year}">${u.year}</a> tournament · Event 1 <b>${u.event1 ?? '—'}</b> · Event 2 <b>${u.event2 ?? '—'}</b> · Event 3 <b>${u.event3 ?? '—'}</b> · Total <b>${u.total ?? '—'}</b></p>
+      <h2>Possible bowlers</h2>
+      <div class="people">${d.people.map((p) => personCard(p, `
+        ${p.years.includes(u.year) ? `<span class="tag green">Listed as bowling in ${u.year}</span>` : ''}
+        <div class="row" style="margin-top:12px"><button type="button" class="small pickher">This is her</button></div>`)).join('') || '<p class="muted">No one with a similar name. Search below or add her as a new bowler.</p>'}</div>
+      <div class="two">
+        <div class="card"><h3>Search for someone else</h3>
+          <input id="ufind" placeholder="Name, previous name or GG#"><div id="ufound" style="margin-top:10px"></div></div>
+        <div class="card"><h3>Not in the records? Add her</h3>
+          <div class="grid" style="grid-template-columns:1fr 1fr">
+            <div class="field"><label>First name</label><input id="nf" value="${esc(words[0] || '')}"></div>
+            <div class="field"><label>Last name</label><input id="nl" value="${esc(words.slice(1).join(' '))}"></div>
+            <div class="field"><label>GG#</label><input id="ng" type="number"></div>
+            <div class="field"><label>Club</label><select id="nc">${clubOptions('')}</select></div>
+          </div>
+          <div class="row"><button type="button" id="addnew">Add bowler with this score</button>
+            <button type="button" class="danger small" id="drop">Remove this score</button></div></div>
+      </div>`;
+    const assign = async (bid) => {
+      try { await api(`unmatched/${u.id}/resolve`, { method: 'POST', body: { bowler_id: Number(bid) } }); toast('Score added'); goQueue('unmatched', d.cursor); } catch (err) { toast(err.message, true); }
+    };
+    $('#q-skip').addEventListener('click', () => goQueue('unmatched', d.cursor));
+    $$('.person').forEach((card) => card.querySelector('.pickher').addEventListener('click', () => assign(card.dataset.p)));
+    let timer;
+    $('#ufind').addEventListener('input', (e) => {
+      clearTimeout(timer);
+      const q = e.target.value.trim();
+      if (q.length < 2) { $('#ufound').innerHTML = ''; return; }
+      timer = setTimeout(async () => {
+        const res = await api(`bowlers?q=${encodeURIComponent(q)}`);
+        $('#ufound').innerHTML = res.bowlers.slice(0, 8).map((b) => `<div class="row" style="margin-bottom:6px"><button type="button" class="ghost small" data-b="${b.id}">This is her</button>
+          <span>${esc(fullName(b))} <span class="muted small">#${esc(b.gg_number ?? '?')} · ${esc(b.club || '')}${b.last_year ? ' · last ' + b.last_year : ''}</span></span></div>`).join('') || '<span class="muted small">No match</span>';
+        $$('#ufound [data-b]').forEach((btn) => btn.addEventListener('click', () => assign(btn.dataset.b)));
+      }, 300);
+    });
+    $('#addnew').addEventListener('click', async () => {
+      const body = { first_name: $('#nf').value, last_name: $('#nl').value, gg_number: $('#ng').value, club_id: $('#nc').value };
+      if (!body.first_name.trim() || !body.last_name.trim()) return toast('Enter her first and last name', true);
+      try { await api(`unmatched/${u.id}/new-bowler`, { method: 'POST', body }); toast('Bowler added with this score'); goQueue('unmatched', d.cursor); } catch (err) { toast(err.message, true); }
+    });
+    $('#drop').addEventListener('click', async () => {
+      if (!confirm(`Remove ${u.name}'s ${u.year} score without giving it to anyone?`)) return;
+      try { await api(`unmatched/${u.id}`, { method: 'DELETE' }); toast('Score removed'); goQueue('unmatched', d.cursor); } catch (err) { toast(err.message, true); }
     });
   }
 
