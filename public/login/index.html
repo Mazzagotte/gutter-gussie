@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Sign in · Director Portal · Idaho Gutter Gussie Club</title>
+  <link rel="icon" href="../favicon.ico">
+  <link rel="stylesheet" href="../manage/manage.css">
+  <style>
+    body{min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--cream)}
+    .signin{width:100%;max-width:400px;background:var(--paper);border:1px solid var(--border);border-radius:12px;padding:28px 28px 24px;box-shadow:0 8px 30px rgba(60,18,79,.08)}
+    .signin .brand{justify-content:center;margin-bottom:6px}
+    .signin .brand img{height:52px}
+    .signin h1{text-align:center;font-size:24px;margin:14px 0 4px}
+    .signin .lead{text-align:center;color:var(--muted);font-size:14px;margin-bottom:18px}
+    .signin .field{margin-bottom:12px}
+    .signin input{min-height:38px;font-size:15px}
+    .signin .check{margin:2px 0 16px;min-height:0}
+    .signin button[type=submit]{width:100%;padding:9px;font-size:15px}
+    .pw{position:relative}
+    .pw input{padding-right:62px}
+    .pw button{position:absolute;right:4px;top:4px;padding:3px 10px;font-size:12px}
+    .help{text-align:center;font-size:13px;color:var(--muted);margin:16px 0 0}
+    #err{display:none}
+    #err.show{display:block}
+  </style>
+</head>
+<body>
+  <main class="signin">
+    <a class="brand" href="/"><img src="../assets/gussie.png" alt="" width="45" height="52"><span>Director Portal<small>Idaho Gutter Gussie Club</small></span></a>
+    <h1>Sign in</h1>
+    <p class="lead">For club officers and directors.</p>
+    <div class="note red" id="err" role="alert"></div>
+    <form id="f" novalidate>
+      <div class="field"><label for="u">Username</label><input id="u" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus></div>
+      <div class="field"><label for="p">Password</label>
+        <div class="pw"><input id="p" name="password" type="password" autocomplete="current-password" required>
+          <button type="button" class="ghost" id="show" aria-controls="p" aria-pressed="false">Show</button></div></div>
+      <label class="check"><input type="checkbox" name="remember"> Keep me signed in for 30 days</label>
+      <button type="submit" id="go">Sign in</button>
+    </form>
+    <p class="help">Forgot your password? Ask the club’s portal manager to set a temporary one.</p>
+  </main>
+  <script>
+  (() => {
+    const f = document.getElementById('f'), err = document.getElementById('err'), go = document.getElementById('go');
+    const next = new URLSearchParams(location.search).get('next');
+    // the part after # (e.g. #/bowler/123) never reaches the server, so the browser keeps it on this page's address
+    const dest = (next && next.startsWith('/manage') && !next.includes('#') ? next : '/manage/') + (location.hash || '');
+    const fail = (msg) => { err.textContent = msg; err.classList.add('show'); go.disabled = false; go.textContent = 'Sign in'; };
+    // already signed in? go straight in
+    fetch('/api/me', { credentials: 'same-origin' }).then((r) => { if (r.ok) location.replace(dest); }).catch(() => {});
+    document.getElementById('show').addEventListener('click', (e) => {
+      const p = document.getElementById('p'), on = p.type === 'password';
+      p.type = on ? 'text' : 'password';
+      e.target.textContent = on ? 'Hide' : 'Show';
+      e.target.setAttribute('aria-pressed', String(on));
+    });
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      err.classList.remove('show');
+      if (!f.username.value.trim() || !f.password.value) return fail('Enter your username and password.');
+      go.disabled = true; go.textContent = 'Signing in…';
+      try {
+        const res = await fetch('/api/login', {
+          method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ username: f.username.value.trim(), password: f.password.value, remember: f.remember.checked }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) { f.password.value = ''; f.password.focus(); return fail(data.error || 'Sign-in failed. Try again.'); }
+        location.replace(data.must_change_password ? '/manage/#/account?first=1' : dest);
+      } catch { fail('Couldn’t reach the server. Check your internet connection.'); }
+    });
+  })();
+  </script>
+</body>
+</html>

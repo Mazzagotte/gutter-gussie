@@ -1,12 +1,31 @@
 # Idaho Gutter Gussie Club — guttergussie.mazzagotte.dev
 
-Mockup of the club website, plus the club records manager at **/manage**.
+Mockup of the club website, plus the **Director Portal** at **/manage** (sign in at **/login**).
 
-The public pages are static files. A small Worker handles `/api/*` for the club records (bowlers, years bowled, tournament scores, 27-game averages), stored in the `gutter-gussie` D1 database.
+The public pages are static files. A small Worker handles `/api/*` and guards `/manage/*`. Club records (bowlers, years bowled, tournament scores, 27-game averages) are stored in the `gutter-gussie` D1 database.
 
 The older membership-application backend is on the `membership-backend` branch for later.
 
-> **No login yet.** `/manage` and `/api/*` are open to anyone who finds them. Before the site goes public, put both behind Cloudflare Access (Zero Trust → Access → Applications → add `guttergussie.mazzagotte.dev/manage*` and `/api/*`), or add a login.
+## Director Portal sign-in
+
+It works like the Ada County USBC portal:
+
+- **Accounts:** a manager adds each person under **People & access** with a username and a temporary password. The person must choose their own password (at least 12 characters) the first time they sign in.
+- **Roles:**
+  - **Manager:** everything, including adding people, changing roles and resetting passwords.
+  - **Editor:** can change bowlers, tournaments, scores and cleanup.
+  - **Director:** sees everything but can't change anything.
+- **Sessions:** last 12 hours, or 30 days with "Keep me signed in". The browser keeps an HttpOnly cookie, and only a hash of it is stored. Changing someone's role, turning their sign-in off, or resetting their password signs them out everywhere.
+- **Lockout:** 5 wrong passwords for one username, or 20 from one address, locks sign-in for 15 minutes.
+- **Change history:** every change records who made it and when. It shows on each bowler's History tab and under People & access → Change history.
+- **Passwords:** hashed with PBKDF2-SHA256 (100,000 iterations, random salt).
+
+**First manager, or if every manager is locked out:**
+
+```bash
+python3 tools/create_manager.py <username> "First Last" > first-manager.sql   # prints the temporary password
+npx wrangler d1 execute DB --remote --file first-manager.sql
+```
 
 ## Files
 
@@ -16,8 +35,10 @@ The older membership-application backend is on the `membership-backend` branch f
 | Styles | `public/styles.css` |
 | Menu, page switching, form preview, Hall of Fame search | `public/site.js` |
 | Past champions, titles by association, host sites | `public/champions.js`, `public/champions-data.js` |
-| Club records manager page | `public/manage/` |
-| Club records API (Worker) | `src/index.js` |
+| Director Portal page | `public/manage/` |
+| Sign-in page | `public/login/` |
+| Portal API, sign-in, roles (Worker) | `src/index.js` |
+| First manager account | `tools/create_manager.py` |
 | Database tables | `migrations/0001_club_records.sql` |
 | Old spreadsheet → seed file converter | `tools/clean_spreadsheets.py` |
 
@@ -35,7 +56,7 @@ Member data is never committed (this repo is public). To rebuild the seed file:
 python3 tools/clean_spreadsheets.py Membership.xlsx Gutter_Gussie_Averages.xlsx seed.json
 ```
 
-Then open `/manage` while the database is empty and choose `seed.json`. It refuses to load a second time once bowlers exist.
+Then sign in as a manager, open `/manage` while the database is empty, and choose `seed.json`. It refuses to load a second time once bowlers exist.
 
 ## Cloudflare setup
 
@@ -48,5 +69,6 @@ Database tables are created by `migrations/`. For a new migration run `npx wrang
 ```bash
 npm install
 npx wrangler d1 migrations apply DB --local
-npm run dev   # http://localhost:8787  ·  manager: http://localhost:8787/manage/
+python3 tools/create_manager.py test.manager "Test Manager" > /tmp/m.sql && npx wrangler d1 execute DB --local --file /tmp/m.sql
+npm run dev   # http://localhost:8787  ·  portal: http://localhost:8787/login/
 ```

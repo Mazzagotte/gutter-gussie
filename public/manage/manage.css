@@ -176,3 +176,35 @@ td input{padding:2px 6px;min-height:26px;min-width:70px;font-size:13.5px}
 }
 main > h1{margin:2px 0 10px}
 main > h2{margin:12px 0 8px}
+
+/* ---------- signed-in person & permissions ---------- */
+body:not(.can-edit) .need-edit{display:none!important}
+body:not(.can-people) .need-people{display:none!important}
+.top{gap:12px}
+.top nav{flex:1;justify-content:flex-end}
+.usermenu{position:relative}
+.usermenu > button{display:flex;align-items:center;gap:8px;background:transparent;border:1px solid var(--border-strong);color:var(--ink);padding:3px 10px 3px 3px}
+.usermenu > button:hover{background:var(--lav-light);border-color:var(--purple)}
+.avatar{display:grid;place-items:center;width:28px;height:28px;border-radius:50%;background:var(--purple);color:#fff;font-size:12px;letter-spacing:.5px}
+.usermenu .who{display:flex;flex-direction:column;align-items:flex-start;line-height:1.1;font-size:13px}
+.usermenu .who small{font-size:10.5px;color:var(--muted);letter-spacing:.5px;text-transform:uppercase}
+.usermenu .menu{position:absolute;right:0;top:calc(100% + 6px);background:var(--paper);border:1px solid var(--border-strong);border-radius:var(--radius);box-shadow:0 8px 24px rgba(60,18,79,.12);min-width:210px;padding:6px;z-index:40}
+.usermenu .menu a,.usermenu .menu button{display:block;width:100%;text-align:left;background:transparent;border:0;border-radius:6px;color:var(--ink);padding:7px 10px;font-size:14px;text-decoration:none}
+.usermenu .menu a:hover,.usermenu .menu button:hover{background:var(--lav-light)}
+.usermenu .menu hr{border:0;border-top:1px solid var(--border);margin:4px 0}
+.role-tag{font-size:11px}
+.matrix td,.matrix th{text-align:center}
+.matrix td:first-child,.matrix th:first-child{text-align:left}
+.yes{color:var(--green);font-size:16px}.no{color:var(--border-strong);font-size:16px}
+.feed{list-style:none;margin:0;padding:0}
+.feed li{display:grid;grid-template-columns:150px 150px 1fr;gap:10px;padding:6px 12px;border-bottom:1px solid var(--border);font-size:14px}
+.feed li:last-child{border-bottom:0}
+.feed time{color:var(--muted);font-size:13px}
+.feed .by{font-weight:600}
+.drawer{background:var(--lav-light);border-top:1px solid var(--border)}
+.drawer td{padding:12px}
+@media(max-width:760px){
+  .usermenu .who{display:none}
+  .usermenu{position:absolute;right:12px;top:8px}
+  .feed li{grid-template-columns:1fr;gap:2px}
+}

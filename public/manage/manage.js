@@ -1,9 +1,11 @@
-// Club Records manager page. Talks to the Worker API under /api/.
+// Director Portal page. Talks to the Worker API under /api/. Only signed-in people get here.
 (() => {
   'use strict';
 
   const app = document.getElementById('app');
   let clubsCache = null;
+  let ME = null; // { user, can, roles, min_password }
+  const can = (p) => !!ME && ME.can.includes(p);
 
   // ---------- helpers ----------
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -16,13 +18,55 @@
   async function api(path, opts = {}) {
     const res = await fetch(`/api/${path}`, {
       method: opts.method || 'GET',
+      credentials: 'same-origin',
       headers: opts.body ? { 'content-type': 'application/json' } : {},
       body: opts.body ? JSON.stringify(opts.body) : undefined,
     });
     let data = null;
     try { data = await res.json(); } catch { /* empty */ }
+    if (res.status === 401) { // signed out (expired, or the manager changed their access)
+      location.replace(`/login/?next=${encodeURIComponent(location.pathname + location.hash)}`);
+      throw new Error('Signed out');
+    }
     if (!res.ok) throw new Error((data && data.error) || `Request failed (${res.status})`);
     return data;
+  }
+
+  const initials = (name) => name.split(/\s+/).filter(Boolean).map((w) => w[0]).slice(0, 2).join('').toUpperCase() || '?';
+  function drawUserMenu() {
+    const u = ME.user;
+    const box = document.getElementById('usermenu');
+    box.innerHTML = `<button type="button" id="umbtn" aria-haspopup="true" aria-expanded="false">
+        <span class="avatar" aria-hidden="true">${esc(initials(u.name))}</span>
+        <span class="who">${esc(u.name)}<small>${esc(ME.roles[u.role]?.label || u.role)}</small></span></button>
+      <div class="menu" id="ummenu" hidden>
+        <a href="#/account">Change password</a>
+        <a href="#/people" class="need-people">People &amp; access</a>
+        <hr><button type="button" id="signout">Sign out</button></div>`;
+    const btn = document.getElementById('umbtn'), menu = document.getElementById('ummenu');
+    const close = () => { menu.hidden = true; btn.setAttribute('aria-expanded', 'false'); };
+    btn.addEventListener('click', (e) => { e.stopPropagation(); menu.hidden = !menu.hidden; btn.setAttribute('aria-expanded', String(!menu.hidden)); });
+    document.addEventListener('click', close);
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+    menu.addEventListener('click', close);
+    document.getElementById('signout').addEventListener('click', async () => {
+      try { await api('logout', { method: 'POST', body: {} }); } catch { /* signed out anyway */ }
+      location.replace('/login/');
+    });
+  }
+  async function loadMe() {
+    ME = await api('me');
+    document.body.classList.toggle('can-edit', can('edit'));
+    document.body.classList.toggle('can-people', can('people'));
+    drawUserMenu();
+  }
+  // Directors can look but not change: turn off every input in the given area.
+  function lockForViewers(root = app) {
+    if (can('edit')) return;
+    root.querySelectorAll('input:not([type=search]):not(.keep-on), select:not(.keep-on), textarea').forEach((el) => {
+      if (el.closest('.toolbar, .search, #filters, #pwf, #quick')) return; // filters and your own password still work
+      el.disabled = true;
+    });
   }
 
   let toastTimer;
@@ -111,20 +155,28 @@
     const [view, arg] = path.split('/');
     const query = new URLSearchParams(hash.includes('?') ? hash.slice(hash.indexOf('?') + 1) : '');
     try {
-      await getClubs();
+      if (!ME) await loadMe();
+      if (ME.user.must_change_password && view !== 'account') { location.replace('#/account?first=1'); return; }
+      if (view !== 'account') await getClubs(); // nothing else loads until a temporary password is changed
       if (!view) await home();
       else if (view === 'bowlers') await bowlers(query);
       else if (view === 'bowler') await bowler(arg, query);
-      else if (view === 'cleanup') await (arg ? cleanupQueue(arg, query) : cleanupHome());
+      else if (view === 'cleanup') {
+        if (!can('edit')) app.innerHTML = '<div class="note">Cleanup is for making changes. Your account can view records but not change them.</div>';
+        else await (arg ? cleanupQueue(arg, query) : cleanupHome());
+      }
       else if (view === 'tournaments') await tournaments();
       else if (view === 'tournament') await tournament(Number(arg));
       else if (view === 'averages') await averages();
+      else if (view === 'account') await account(query);
+      else if (view === 'people') await people(arg);
       else app.innerHTML = '<p>Page not found. <a href="#/">Back to overview</a></p>';
     } catch (err) {
       app.innerHTML = `<div class="note red">${esc(err.message)}</div>`;
     }
     if (path !== lastPath) window.scrollTo(0, 0);
     lastPath = path;
+    lockForViewers();
     fitBoxes();
     // move focus to the page for screen readers, but never steal it from a box someone is typing in
     if (!app.contains(document.activeElement)) app.focus({ preventScroll: true });
@@ -150,7 +202,7 @@
         <form id="quick" class="row">
           <input name="q" placeholder="Name, GG# or USBC #" style="max-width:420px" autofocus aria-label="Find a bowler">
           <button>Search</button>
-          <a class="btn ghost" href="#/bowler/new">Add a bowler</a>
+          <a class="btn ghost need-edit" href="#/bowler/new">Add a bowler</a>
         </form>
       </div>`;
     $('#quick').addEventListener('submit', (e) => {
@@ -217,7 +269,7 @@
     const flag = query.get('flag') || '';
     let page = Number(query.get('page') || 1);
     app.innerHTML = `
-      <div class="pagehead"><div class="title"><h1>Bowlers</h1></div><a class="btn" href="#/bowler/new">Add a bowler</a></div>
+      <div class="pagehead"><div class="title"><h1>Bowlers</h1></div><a class="btn need-edit" href="#/bowler/new">Add a bowler</a></div>
       <form id="filters" class="search" autocomplete="off">
         <input name="q" type="search" value="${esc(q)}" placeholder="Name, previous name, GG# or USBC #" aria-label="Search bowlers">
         <select name="club" aria-label="Club">${clubOptions(club, 'All clubs')}</select>
@@ -322,7 +374,8 @@
     const tabs = [
       { key: 'profile', label: 'Profile' },
       { key: 'bowling', label: 'Years &amp; average', n: yearsBowled || '' },
-      ...(isNew ? [] : [{ key: 'scores', label: 'Scores', n: data.results.length || '' }, { key: 'merge', label: 'Merge' }]),
+      ...(isNew ? [] : [{ key: 'scores', label: 'Scores', n: data.results.length || '' }, { key: 'history', label: 'History' }]),
+      ...(isNew || !can('edit') ? [] : [{ key: 'merge', label: 'Merge' }]),
     ];
 
     app.innerHTML = `
@@ -335,11 +388,11 @@
           ${b.gg_number ? `<span class="gg">#${esc(b.gg_number)}</span>` : ''}
           ${statusTag(b.status)}${b.original_member ? '<span class="tag gold">Original Member</span>' : ''}
         </div>
-        <div class="row"><span class="dirty" id="dirty" hidden>Unsaved changes</span>
+        <div class="row need-edit"><span class="dirty" id="dirty" hidden>Unsaved changes</span>
           <button form="bf" id="savebtn">${isNew ? 'Add bowler' : inQueue ? 'Save, mark checked &amp; next →' : 'Save'}</button></div>
       </div>
       ${data.same_gg.length ? `<div class="note red">GG# ${esc(b.gg_number)} is also on ${data.same_gg.map((o) => `<a href="#/bowler/${o.id}">${esc(fullName(o))}</a> (${esc(o.club || 'no club')})`).join(', ')}. One of them needs a different number.</div>` : ''}
-      ${b.review_note ? `<div class="note"><b>To check:</b> ${esc(b.review_note)}${inQueue ? '' : '<button type="button" class="small ghost" id="clear-review">Mark as checked</button>'}</div>` : ''}
+      ${b.review_note ? `<div class="note"><b>To check:</b> ${esc(b.review_note)}${inQueue ? '' : '<button type="button" class="small ghost need-edit" id="clear-review">Mark as checked</button>'}</div>` : ''}
       ${isNew ? '' : `<div class="facts">
         <div class="big"><span>Average</span><b>${avg && avg.value != null ? avg.value : '—'}</b> ${avg ? `<span class="tag ${avg.method === '27-game' ? 'green' : avg.value == null ? 'red' : 'gold'}">${avg.value == null ? 'USBC needed' : esc(avg.method)}</span>` : ''}</div>
         <div><span>Years bowled</span><b>${yearsBowled || '—'}</b></div>
@@ -386,7 +439,7 @@
           <div class="card">
             <h3>Years bowled <span class="muted" id="ycount"></span></h3>
             <div class="years" id="years" style="margin-top:8px"></div>
-            <div class="row"><input id="newyear" type="number" placeholder="Add a year" style="max-width:130px" aria-label="Add a year"><button type="button" class="ghost small" id="addyear">Add</button></div>
+            <div class="row need-edit"><input id="newyear" type="number" placeholder="Add a year" style="max-width:130px" aria-label="Add a year"><button type="button" class="ghost small" id="addyear">Add</button></div>
             <p class="small muted" style="margin:8px 0 0">Years bowled = the longer of this list or the old sheet’s count. Gold years had a “?” in the old sheet.</p>
           </div>
         </div>`)}
@@ -395,18 +448,29 @@
           <thead><tr><th>Year</th><th class="num">Event 1</th><th class="num">Event 2</th><th class="num">Event 3</th><th class="num">Total</th><th>Placing</th><th>Award</th></tr></thead><tbody>
           ${data.results.map((r) => `<tr><td><a href="#/tournament/${r.year}">${r.year}</a></td><td class="num">${r.event1 ?? ''}</td><td class="num">${r.event2 ?? ''}</td><td class="num">${r.event3 ?? ''}</td><td class="num"><b>${r.total ?? ''}</b></td><td>${esc(r.placing)}</td><td>${esc(r.award)}</td></tr>`).join('')}
           </tbody></table></div>` : '<div class="card muted">No scores on record yet. Scores come in from a tournament year’s standings.</div>')}
-      ${isNew ? '' : panel('bowler', 'merge', `<div class="card">
+      ${isNew ? '' : panel('bowler', 'history', '<div id="hist"><p class="muted small">Loading…</p></div>')}
+      ${isNew || !can('edit') ? '' : panel('bowler', 'merge', `<div class="card">
           <h3>Same person as another record?</h3>
           <p class="muted small" style="margin-top:4px">Find the other record and merge it into this one. Years and scores are combined, blank fields here are filled from the other record, and the other record is removed.</p>
           <input id="mergefind" placeholder="Search name or GG#" style="max-width:320px">
           <div id="mergefound" style="margin-top:10px"></div>
         </div>`)}`;
 
-    wireTabs('bowler');
+    const loadHistory = async () => {
+      const box = $('#hist');
+      if (!box || box.dataset.loaded) return;
+      box.dataset.loaded = '1';
+      try {
+        const h = await api(`activity?type=bowler&target=${id}&limit=100`);
+        box.innerHTML = feedHtml(h.items, 'No changes recorded yet. Changes made from now on show up here, with who made them.');
+      } catch (err) { box.innerHTML = `<div class="note red">${esc(err.message)}</div>`; }
+    };
+    wireTabs('bowler', (k) => { if (k === 'history') loadHistory(); });
+    if (tabMemory.bowler === 'history') loadHistory();
 
     const drawYears = () => {
       years.sort((x, y) => x.year - y.year);
-      $('#years').innerHTML = years.map((y, i) => `<span class="chip ${y.uncertain ? 'unsure' : ''}" title="${y.uncertain ? 'Marked with ? in the old sheet' : ''}">${y.year}${y.uncertain ? '?' : ''}<button type="button" data-i="${i}" aria-label="Remove ${y.year}">×</button></span>`).join('') || '<span class="muted small">None listed</span>';
+      $('#years').innerHTML = years.map((y, i) => `<span class="chip ${y.uncertain ? 'unsure' : ''}" title="${y.uncertain ? 'Marked with ? in the old sheet' : ''}">${y.year}${y.uncertain ? '?' : ''}<button type="button" class="need-edit" data-i="${i}" aria-label="Remove ${y.year}">×</button></span>`).join('') || '<span class="muted small">None listed</span>';
       $('#ycount').textContent = years.length ? `(${years.length})` : '';
       $$('#years button').forEach((btn) => btn.addEventListener('click', () => { years.splice(Number(btn.dataset.i), 1); markDirty(); drawYears(); }));
     };
@@ -470,6 +534,232 @@
         }, 300);
       });
     }
+  }
+
+  // ---------- change history ----------
+  const when = (at) => {
+    const d = new Date(String(at).replace(' ', 'T') + 'Z');
+    return isNaN(d) ? at : d.toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+  };
+  const targetLink = (a) => (a.target_type === 'bowler' && a.target_id ? `#/bowler/${a.target_id}`
+    : a.target_type === 'tournament' && a.target_id ? `#/tournament/${a.target_id}` : '');
+  function feedHtml(items, empty) {
+    if (!items.length) return `<div class="card muted">${esc(empty)}</div>`;
+    return `<div class="table-wrap scroll"><ul class="feed">${items.map((a) => {
+      const link = targetLink(a);
+      return `<li><time datetime="${esc(a.at)}">${esc(when(a.at))}</time><span class="by">${esc(a.user_name || 'Unknown')}</span>
+        <span>${link ? `<a href="${link}">${esc(a.summary)}</a>` : esc(a.summary)}</span></li>`;
+    }).join('')}</ul></div>`;
+  }
+
+  // ---------- your account ----------
+  async function account(query) {
+    setNav('');
+    const u = ME.user;
+    const first = u.must_change_password;
+    app.innerHTML = `
+      <div class="pagehead"><div class="title"><h1>${first ? 'Choose your password' : 'Your account'}</h1></div></div>
+      ${first ? `<div class="note">Welcome, ${esc(u.first_name || u.name)}! You signed in with a temporary password. Choose your own before using the portal.</div>` : ''}
+      <div class="two">
+        <form id="pwf" class="card" autocomplete="on">
+          <h2 style="margin-bottom:10px">Change password</h2>
+          <input type="text" name="username" value="${esc(u.username)}" autocomplete="username" hidden>
+          <div class="field" style="margin-bottom:8px"><label for="pw0">${first ? 'Temporary password' : 'Current password'}</label><input id="pw0" type="password" name="current" autocomplete="current-password" required></div>
+          <div class="field" style="margin-bottom:8px"><label for="pw1">New password</label><input id="pw1" type="password" name="password" autocomplete="new-password" minlength="${ME.min_password}" required></div>
+          <div class="field" style="margin-bottom:12px"><label for="pw2">New password again</label><input id="pw2" type="password" name="again" autocomplete="new-password" required></div>
+          <p class="small muted">At least ${ME.min_password} characters. A short sentence you’ll remember works well. Changing it signs you out on your other devices.</p>
+          <button>Save new password</button>
+        </form>
+        <div class="card">
+          <h2 style="margin-bottom:10px">Signed in as</h2>
+          <div class="person" style="border:0;padding:0;background:none"><dl>
+            <dt>Name</dt><dd>${esc(u.name)}</dd>
+            <dt>Username</dt><dd>${esc(u.username)}</dd>
+            <dt>Role</dt><dd>${esc(ME.roles[u.role]?.label)} <span class="muted small">· ${esc(ME.roles[u.role]?.about)}</span></dd>
+            ${u.title ? `<dt>Title</dt><dd>${esc(u.title)}</dd>` : ''}
+            ${u.email ? `<dt>Email</dt><dd>${esc(u.email)}</dd>` : ''}
+          </dl></div>
+          <p class="small muted" style="margin-top:10px">To change your name, role or email, ask the portal manager.</p>
+        </div>
+      </div>`;
+    $('#pwf').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const f = e.target;
+      if (f.password.value !== f.again.value) return toast('The new passwords don’t match', true);
+      if (f.password.value.length < ME.min_password) return toast(`Use at least ${ME.min_password} characters`, true);
+      try {
+        await api('account/password', { method: 'POST', body: { current: f.current.value, password: f.password.value } });
+        toast('Password changed');
+        await loadMe();
+        location.hash = '#/';
+      } catch (err) { toast(err.message, true); }
+    });
+  }
+
+  // ---------- people & access (managers) ----------
+  function tempPassword() {
+    const words = ['strike', 'spare', 'pin', 'lane', 'alley', 'gussie', 'hook', 'pocket', 'tenpin', 'split', 'frame', 'gutter', 'turkey', 'double', 'approach', 'arrow'];
+    const r = (n) => crypto.getRandomValues(new Uint32Array(1))[0] % n;
+    return `${words[r(words.length)]}-${words[r(words.length)]}-${words[r(words.length)]}-${100 + r(900)}`;
+  }
+  const roleOptions = (sel) => Object.entries(ME.roles).map(([k, v]) => `<option value="${k}"${k === sel ? ' selected' : ''}>${esc(v.label)}</option>`).join('');
+
+  async function people(tab) {
+    setNav('people');
+    if (!can('people')) { app.innerHTML = '<div class="note">Only the portal manager can see accounts.</div>'; return; }
+    const list = await api('people');
+    const active = list.filter((p) => !p.disabled).length;
+    const tabs = [{ key: 'people', label: 'Accounts', n: active }, { key: 'roles', label: 'What each role can do' }, { key: 'activity', label: 'Change history' }];
+    if (tab && tabs.some((t) => t.key === tab)) tabMemory.people = tab;
+    app.innerHTML = `
+      <div class="pagehead"><div class="title"><h1>People &amp; access</h1><span class="muted small">${active} active account${active === 1 ? '' : 's'}</span></div>
+        <button type="button" id="addbtn">+ Add a person</button></div>
+      <div id="addbox" hidden></div>
+      ${tabsHtml('people', tabs, 'people')}
+      ${panel('people', 'people', `<div class="table-wrap scroll"><table>
+        <thead><tr><th>Name</th><th>Username</th><th>Role</th><th class="hide-sm">Title</th><th class="hide-sm">Last sign-in</th><th class="num hide-sm">Changes</th><th></th></tr></thead>
+        <tbody>${list.map((p) => `<tr class="click" data-p="${p.id}">
+          <td><b>${esc(fullName(p))}</b>${p.id === ME.user.id ? ' <span class="tag">you</span>' : ''}</td>
+          <td>${esc(p.username)}</td>
+          <td><span class="tag ${p.role === 'manager' ? 'gold' : p.role === 'editor' ? 'green' : ''}">${esc(ME.roles[p.role]?.label || p.role)}</span></td>
+          <td class="hide-sm">${esc(p.title)}</td>
+          <td class="hide-sm small">${p.last_login_at ? esc(when(p.last_login_at)) : '<span class="muted">Never</span>'}</td>
+          <td class="num hide-sm">${p.changes || ''}</td>
+          <td>${p.disabled ? '<span class="tag red">Sign-in off</span>' : p.must_change_password ? '<span class="tag gold">Temporary password</span>' : ''}</td></tr>`).join('')}
+        </tbody></table></div>
+        <p class="small muted">Click someone to change their role, turn their sign-in off, or set a temporary password. Accounts are turned off rather than deleted, so the change history keeps their name.</p>`)}
+      ${panel('people', 'roles', `<div class="table-wrap"><table class="matrix">
+        <thead><tr><th>What they can do</th>${Object.values(ME.roles).map((r) => `<th>${esc(r.label)}</th>`).join('')}</tr></thead><tbody>
+        ${[['See bowlers, tournaments, scores and averages', 'view'], ['Download lists (CSV)', 'view'], ['Change bowler records, years and averages', 'edit'],
+          ['Upload standings and change scores', 'edit'], ['Cleanup: shared GG#s, duplicates, merges', 'edit'], ['Add people, change roles, reset passwords', 'people']]
+          .map(([what, perm]) => `<tr><td>${what}</td>${Object.values(ME.roles).map((r) => `<td>${r.can.includes(perm) ? '<span class="yes" aria-label="yes">✓</span>' : '<span class="no" aria-label="no">—</span>'}</td>`).join('')}</tr>`).join('')}
+        </tbody></table></div>
+        <p class="small muted">${Object.values(ME.roles).map((r) => `<b>${esc(r.label)}:</b> ${esc(r.about)}`).join('<br>')}</p>`)}
+      ${panel('people', 'activity', `<div class="toolbar"><select id="actwho" aria-label="Whose changes"><option value="">Everyone</option>${list.map((p) => `<option value="${p.id}">${esc(fullName(p))}</option>`).join('')}</select><span class="count" id="actcount"></span></div>
+        <div id="actfeed"><p class="muted small">Loading…</p></div><div class="row"><button type="button" class="ghost small" id="actmore" hidden>Show older</button></div>`)}`;
+
+    // --- change history tab ---
+    let oldest = null, items = [];
+    const loadActivity = async (reset) => {
+      if (reset) { oldest = null; items = []; }
+      const who = $('#actwho').value;
+      const res = await api(`activity?limit=100${who ? `&user=${who}` : ''}${oldest ? `&before=${oldest}` : ''}`);
+      items = items.concat(res.items);
+      oldest = items.length ? items[items.length - 1].id : null;
+      $('#actfeed').innerHTML = feedHtml(items, 'No changes recorded yet.');
+      $('#actcount').textContent = `${items.length}${res.more ? '+' : ''} changes`;
+      $('#actmore').hidden = !res.more;
+      fitBoxes();
+    };
+    let actLoaded = false;
+    const showTab = (k) => { if (k === 'activity' && !actLoaded) { actLoaded = true; loadActivity(true); } };
+    wireTabs('people', showTab);
+    showTab(tabMemory.people);
+    $('#actwho').addEventListener('change', () => loadActivity(true));
+    $('#actmore').addEventListener('click', () => loadActivity(false));
+
+    // --- add a person ---
+    $('#addbtn').addEventListener('click', () => {
+      const box = $('#addbox');
+      if (!box.hidden) { box.hidden = true; return; }
+      const pw = tempPassword();
+      box.hidden = false;
+      box.innerHTML = `<form id="addf" class="card" autocomplete="off">
+        <div class="spread" style="margin-bottom:8px"><h2>Add a person</h2><button type="button" class="ghost small" id="addcancel">Cancel</button></div>
+        <div class="grid">
+          <div class="field"><label for="a-first">First name</label><input id="a-first" name="first_name" required maxlength="80"></div>
+          <div class="field"><label for="a-last">Last name</label><input id="a-last" name="last_name" maxlength="80"></div>
+          <div class="field"><label for="a-user">Username (to sign in)</label><input id="a-user" name="username" required maxlength="64" autocapitalize="none" spellcheck="false" placeholder="e.g. cami.jefferies"></div>
+          <div class="field"><label for="a-role">Role</label><select id="a-role" name="role">${roleOptions('director')}</select></div>
+          <div class="field"><label for="a-title">Title</label><input id="a-title" name="title" maxlength="100" placeholder="e.g. Tournament Director"></div>
+          <div class="field"><label for="a-email">Email</label><input id="a-email" name="email" type="email" maxlength="200"></div>
+          <div class="field span2"><label for="a-pw">Temporary password</label>
+            <div class="row" style="flex-wrap:nowrap"><input id="a-pw" name="password" value="${esc(pw)}" minlength="${ME.min_password}" required spellcheck="false">
+            <button type="button" class="ghost small" id="newpw">New one</button></div></div>
+        </div>
+        <p class="small muted" style="margin:10px 0">Give them the username and temporary password privately (in person, by phone, or a text). They’ll choose their own password the first time they sign in at <b>${esc(location.origin)}/login</b>.</p>
+        <button>Add person</button>
+      </form>`;
+      const f = $('#addf');
+      const userBox = f.username;
+      let userTouched = false;
+      userBox.addEventListener('input', () => { userTouched = true; });
+      const suggest = () => {
+        if (userTouched) return;
+        userBox.value = [f.first_name.value, f.last_name.value].map((x) => x.trim().toLowerCase().replace(/[^a-z0-9]+/g, '')).filter(Boolean).join('.');
+      };
+      f.first_name.addEventListener('input', suggest);
+      f.last_name.addEventListener('input', suggest);
+      $('#newpw').addEventListener('click', () => { f.password.value = tempPassword(); });
+      $('#addcancel').addEventListener('click', () => { box.hidden = true; });
+      f.first_name.focus();
+      f.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const body = Object.fromEntries(new FormData(f));
+        try {
+          const added = await api('people', { method: 'POST', body });
+          box.innerHTML = `<div class="card"><h2 style="margin-bottom:8px">${esc(fullName(added))} can now sign in</h2>
+            <p>Give them these privately. They’ll be asked to choose their own password the first time:</p>
+            <div class="facts" style="display:inline-flex"><div><span>Sign in at</span><b style="font-size:16px">${esc(location.origin)}/login</b></div>
+              <div><span>Username</span><b style="font-size:16px">${esc(added.username)}</b></div><div><span>Temporary password</span><b style="font-size:16px">${esc(body.password)}</b></div></div>
+            <div class="row"><button type="button" class="ghost small" id="copyinfo">Copy these details</button><button type="button" class="small" id="donebtn">Done</button></div></div>`;
+          $('#copyinfo').addEventListener('click', async () => {
+            const text = `Gutter Gussie Director Portal\nSign in at: ${location.origin}/login\nUsername: ${added.username}\nTemporary password: ${body.password}\nYou'll choose your own password the first time you sign in.`;
+            try { await navigator.clipboard.writeText(text); toast('Copied'); } catch { toast('Couldn’t copy. Select the text instead.', true); }
+          });
+          $('#donebtn').addEventListener('click', () => render());
+        } catch (err) { toast(err.message, true); }
+      });
+    });
+
+    // --- edit someone ---
+    $$('tr[data-p]').forEach((tr) => tr.addEventListener('click', (e) => {
+      if (e.target.closest('.drawer')) return;
+      const open = tr.nextElementSibling && tr.nextElementSibling.classList.contains('drawer');
+      $$('tr.drawer').forEach((d) => d.remove());
+      if (open) return;
+      const p = list.find((x) => String(x.id) === tr.dataset.p);
+      const self = p.id === ME.user.id;
+      const d = document.createElement('tr');
+      d.className = 'drawer';
+      d.innerHTML = `<td colspan="7"><form class="pf" autocomplete="off">
+        <div class="grid">
+          <div class="field"><label>First name</label><input name="first_name" value="${esc(p.first_name)}" required></div>
+          <div class="field"><label>Last name</label><input name="last_name" value="${esc(p.last_name)}"></div>
+          <div class="field"><label>Role</label><select name="role"${self ? ' disabled' : ''}>${roleOptions(p.role)}</select></div>
+          <div class="field"><label>Title</label><input name="title" value="${esc(p.title)}"></div>
+          <div class="field span2"><label>Email</label><input name="email" type="email" value="${esc(p.email)}"></div>
+          <label class="check"><input type="checkbox" name="disabled"${p.disabled ? ' checked' : ''}${self ? ' disabled' : ''}> Turn off sign-in</label>
+        </div>
+        <div class="row" style="margin-top:10px"><button>Save</button>
+          ${self ? '<span class="small muted">This is you. Another manager has to change your role.</span>' : `<button type="button" class="ghost small resetpw">Set a temporary password…</button>`}
+          <span class="small muted" style="margin-left:auto">Username: ${esc(p.username)} · added ${esc(when(p.created_at))}</span></div>
+        <div class="pwbox" hidden></div>
+      </form></td>`;
+      tr.after(d);
+      const f = d.querySelector('form');
+      f.addEventListener('submit', async (e2) => {
+        e2.preventDefault();
+        const body = { first_name: f.first_name.value, last_name: f.last_name.value, title: f.title.value, email: f.email.value,
+          role: self ? p.role : f.role.value, disabled: self ? false : f.disabled.checked };
+        try { await api(`people/${p.id}`, { method: 'PUT', body }); toast('Saved'); render(); } catch (err) { toast(err.message, true); }
+      });
+      const rb = f.querySelector('.resetpw');
+      if (rb) rb.addEventListener('click', () => {
+        const box = f.querySelector('.pwbox');
+        const pw = tempPassword();
+        box.hidden = false;
+        box.innerHTML = `<div class="note" style="margin-top:10px">They’ll be signed out everywhere and must choose a new password at their next sign-in.
+          <div class="row" style="margin-top:8px"><input class="tmp" value="${esc(pw)}" style="max-width:280px" spellcheck="false" aria-label="Temporary password"><button type="button" class="small setpw">Set this password</button></div></div>`;
+        box.querySelector('.setpw').addEventListener('click', async () => {
+          const val = box.querySelector('.tmp').value;
+          try {
+            await api(`people/${p.id}/password`, { method: 'POST', body: { password: val } });
+            box.innerHTML = `<div class="note" style="margin-top:10px">Temporary password set for <b>${esc(fullName(p))}</b>: <b>${esc(val)}</b> (username <b>${esc(p.username)}</b>). Give it to them privately.</div>`;
+          } catch (err) { toast(err.message, true); }
+        });
+      });
+    }));
   }
 
   // ---------- cleanup queues ----------
@@ -701,7 +991,7 @@
       { key: 'scores', label: 'Scores', n: t.results.length },
       { key: 'unmatched', label: 'Without a bowler', n: t.unmatched.length || '', warn: t.unmatched.length > 0 },
       { key: 'noscores', label: 'Bowled, no scores', n: t.bowled_without_scores.length || '' },
-      { key: 'upload', label: 'Upload standings' },
+      ...(can('edit') ? [{ key: 'upload', label: 'Upload standings' }] : []),
       { key: 'details', label: 'Year details' },
     ];
     app.innerHTML = `
@@ -725,16 +1015,16 @@
             <td><a href="#/bowler/${r.bowler_id}">${esc(r.last_name)}, ${esc(r.first_name)}</a> <span class="muted small">#${esc(r.gg_number ?? '')}</span></td><td class="hide-sm">${esc(r.club || '')}</td>
             <td class="num">${r.event1 ?? ''}</td><td class="num">${r.event2 ?? ''}</td><td class="num">${r.event3 ?? ''}</td><td class="num"><b>${r.total ?? ''}</b></td>
             <td><input name="placing" value="${esc(r.placing)}" placeholder="—" aria-label="Placing"></td><td><input name="award" value="${esc(r.award)}" placeholder="—" aria-label="Award"></td>
-            <td><button type="button" class="danger small del" title="Delete this score" aria-label="Delete this score">×</button></td></tr>`).join('')}
+            <td><button type="button" class="danger small del need-edit" title="Delete this score" aria-label="Delete this score">×</button></td></tr>`).join('')}
         </tbody></table></div>` : '<div class="card muted">No scores yet for this year. Use <b>Upload standings</b>.</div>')}
 
       ${panel('year', 'unmatched', t.unmatched.length ? `
         <p class="muted small">Names from the standings that didn’t match exactly one bowler. Pick one here, or go through them one at a time in <a href="#/cleanup/unmatched">Cleanup</a>.</p>
         <div class="table-wrap scroll"><table><thead><tr><th>Name in standings</th><th class="num">Total</th><th>Pick the bowler</th><th></th></tr></thead><tbody>
         ${t.unmatched.map((u) => `<tr data-u="${u.id}"><td><b>${esc(u.name)}</b></td><td class="num">${u.total ?? ''}</td>
-          <td><div class="row">${u.candidates.map((c) => `<button type="button" class="ghost small pick" data-b="${c.id}">${esc(fullName(c))} #${esc(c.gg_number ?? '?')} · ${esc(c.club || '')}</button>`).join('')}
-            <input class="find" placeholder="Search name or GG#" style="width:190px" aria-label="Search for the bowler"></div><div class="found row" style="margin-top:4px"></div></td>
-          <td><button type="button" class="danger small dismiss">Remove</button></td></tr>`).join('')}
+          <td><div class="row">${u.candidates.map((c) => `<button type="button" class="ghost small pick need-edit" data-b="${c.id}">${esc(fullName(c))} #${esc(c.gg_number ?? '?')} · ${esc(c.club || '')}</button>`).join('')}
+            <input class="find need-edit" placeholder="Search name or GG#" style="width:190px" aria-label="Search for the bowler"></div><div class="found row" style="margin-top:4px"></div></td>
+          <td><button type="button" class="danger small dismiss need-edit">Remove</button></td></tr>`).join('')}
         </tbody></table></div>` : '<div class="card muted">Every score this year is matched to a bowler.</div>')}
 
       ${panel('year', 'noscores', t.bowled_without_scores.length ? `
@@ -751,7 +1041,7 @@
       ${panel('year', 'details', `<form id="tf" class="card"><div class="grid">
         ${inp('location', 'Location')}${inp('dates', 'Dates')}${inp('events', 'Events')}${inp('divisions', 'Divisions')}
         <div class="field wide"><label for="t-notes">Notes</label><textarea id="t-notes" name="notes" rows="2">${esc(info.notes || '')}</textarea></div>
-      </div><div class="row" style="margin-top:10px"><button>Save year details</button></div></form>`)}`;
+      </div><div class="row need-edit" style="margin-top:10px"><button>Save year details</button></div></form>`)}`;
 
     wireTabs('year');
 

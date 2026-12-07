@@ -1,8 +1,10 @@
-// Idaho Gutter Gussie Club: club records API used by the manager page (/manage).
-// The public site in public/ is served straight from assets; only /api/* runs here.
+// Idaho Gutter Gussie Club: Director Portal.
+// The public site in public/ is served straight from assets. The Worker handles /api/* and
+// guards /manage/* (the portal) so only signed-in people can open it.
 //
-// NOTE: no login yet (the site isn't live). Anyone who finds /manage can read and edit.
-// Put /manage and /api/* behind Cloudflare Access before the site goes public.
+// Sign-in works like the Ada County USBC portal: a manager creates each account with a temporary
+// password, the person must change it at first sign-in, sessions live in an HttpOnly cookie
+// (only a hash of the token is stored), and repeated failed sign-ins lock that name out for 15 minutes.
 
 const PAGE_SIZE = 50;
 
@@ -13,16 +15,39 @@ const BOWLER_FIELDS = {
   status: 'text', status_note: 'text', legacy_years_bowled: 'int', usbc_average: 'int',
   usbc_average_season: 'text', games_200: 'int', notes: 'text', review_note: 'text',
 };
+const FIELD_LABELS = {
+  gg_number: 'GG#', first_name: 'first name', last_name: 'last name', previous_names: 'previous names', club_id: 'club',
+  address: 'address', city: 'city', state: 'state', zip: 'ZIP', phone: 'phone', email: 'email', usbc_number: 'USBC #',
+  qualified_date: 'qualified date', original_member: 'Original Member', qualifying_score: 'qualifying score',
+  status: 'status', status_note: 'status note', legacy_years_bowled: 'old-sheet years count', usbc_average: 'USBC average',
+  usbc_average_season: 'USBC average season', games_200: '200 games', notes: 'notes', review_note: 'to-check note',
+};
 const STATUSES = ['', 'active', 'inactive', 'moved', 'deceased'];
+
+// ---------- roles ----------
+// view: see everything · edit: change bowlers, tournaments and scores · people: manage accounts
+const ROLES = {
+  manager: { label: 'Manager', can: ['view', 'edit', 'people'], about: 'Everything, including adding people, changing roles and resetting passwords.' },
+  editor: { label: 'Editor', can: ['view', 'edit'], about: 'Sees everything and can change bowlers, tournaments, scores and cleanup.' },
+  director: { label: 'Director', can: ['view'], about: 'Sees everything but can’t change anything.' },
+};
+
+const SESSION_COOKIE = 'gg_portal_session';
+const SESSION_MS = 12 * 3600e3;
+const REMEMBER_MS = 30 * 24 * 3600e3;
+const MIN_PASSWORD = 12;
+const LOGIN_LIMITS = { username: 5, address: 20, windowMs: 15 * 60e3, lockMs: 15 * 60e3 };
+const PBKDF2_ITERATIONS = 100000; // the most Workers allows
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(request);
     try {
-      return await route(request, env, url);
+      if (url.pathname.startsWith('/api/')) return await route(request, env, url);
+      if (url.pathname === '/manage' || url.pathname.startsWith('/manage/')) return await guardPortal(request, env, url);
+      return env.ASSETS.fetch(request);
     } catch (err) {
-      if (err instanceof HttpError) return json({ error: err.message }, err.status);
+      if (err instanceof HttpError) return json({ error: err.message }, err.status, err.headers);
       console.error(err);
       return json({ error: 'Something went wrong on the server.' }, 500);
     }
@@ -30,13 +55,13 @@ export default {
 };
 
 class HttpError extends Error {
-  constructor(status, message) { super(message); this.status = status; }
+  constructor(status, message, headers) { super(message); this.status = status; this.headers = headers; }
 }
 
-function json(data, status = 200) {
+function json(data, status = 200, headers = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers },
   });
 }
 
@@ -44,43 +69,233 @@ async function body(request) {
   try { return await request.json(); } catch { throw new HttpError(400, 'Request body must be JSON.'); }
 }
 
+// ---------- passwords, sessions ----------
+
+const b64url = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const fromB64url = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+
+async function derive(password, salt) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  return crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: PBKDF2_ITERATIONS }, key, 256);
+}
+function checkPassword(pw) {
+  if (typeof pw !== 'string' || pw.length < MIN_PASSWORD || pw.length > 1024) throw new HttpError(400, `Passwords need at least ${MIN_PASSWORD} characters.`);
+}
+async function hashPassword(pw) {
+  checkPassword(pw);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  return { salt: b64url(salt), hash: b64url(await derive(pw, salt)) };
+}
+async function verifyPassword(pw, saltText, hashText) {
+  let salt, expected;
+  try { salt = fromB64url(saltText); expected = fromB64url(hashText); } catch { return false; }
+  const actual = new Uint8Array(await derive(String(pw), salt));
+  if (actual.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < actual.length; i++) diff |= actual[i] ^ expected[i];
+  return diff === 0;
+}
+async function sha256(text) { return b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))); }
+
+function getCookie(request, name) {
+  const m = (request.headers.get('cookie') || '').match(new RegExp(`(?:^|;\\s*)${name}=([^;]+)`));
+  return m ? m[1] : null;
+}
+function sessionCookie(token, expiresAt, persistent) {
+  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict${persistent ? `; Expires=${new Date(expiresAt).toUTCString()}` : ''}`;
+}
+const clearCookie = `${SESSION_COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`;
+
+async function currentUser(request, db) {
+  const token = getCookie(request, SESSION_COOKIE);
+  if (!token) return null;
+  const row = await db.prepare(
+    `SELECT u.* FROM portal_sessions s JOIN portal_users u ON u.id = s.user_id
+     WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0`
+  ).bind(await sha256(token), Date.now()).first();
+  return row || null;
+}
+
+function sameOrigin(request, url) {
+  const origin = request.headers.get('origin');
+  if (!origin) return false;
+  try { return new URL(origin).host === url.host; } catch { return false; }
+}
+
+// Lock a username (or address) for 15 minutes after too many failed sign-ins.
+function throttleKeys(username, ip) {
+  const keys = [{ key: `user:${String(username).trim().toLowerCase().slice(0, 128)}`, limit: LOGIN_LIMITS.username }];
+  if (ip) keys.push({ key: `ip:${ip.slice(0, 64)}`, limit: LOGIN_LIMITS.address });
+  return keys;
+}
+async function lockedFor(db, keys) {
+  const list = keys.map((k) => k.key);
+  const { results } = await db.prepare(`SELECT locked_until FROM portal_login_attempts WHERE key IN (${list.map(() => '?').join(',')})`).bind(...list).all();
+  return Math.max(0, ...results.map((r) => r.locked_until - Date.now()));
+}
+async function recordFailure(db, keys) {
+  const now = Date.now(), windowStart = now - LOGIN_LIMITS.windowMs, lockUntil = now + LOGIN_LIMITS.lockMs;
+  await db.batch([
+    ...keys.map(({ key, limit }) => db.prepare(
+      `INSERT INTO portal_login_attempts (key, failures, window_start, locked_until) VALUES (?, 1, ?, CASE WHEN 1 >= ? THEN ? ELSE 0 END)
+       ON CONFLICT(key) DO UPDATE SET
+         failures = CASE WHEN window_start < ? THEN 1 ELSE failures + 1 END,
+         locked_until = CASE WHEN (CASE WHEN window_start < ? THEN 1 ELSE failures + 1 END) >= ? THEN ? ELSE locked_until END,
+         window_start = CASE WHEN window_start < ? THEN ? ELSE window_start END`
+    ).bind(key, now, limit, lockUntil, windowStart, windowStart, limit, lockUntil, windowStart, now)),
+    db.prepare('DELETE FROM portal_login_attempts WHERE window_start < ? AND locked_until < ?').bind(now - 86400e3, now),
+  ]);
+}
+
+async function login(request, db) {
+  const data = await body(request);
+  const username = String(data.username || '').trim().toLowerCase();
+  const password = String(data.password || '');
+  const keys = throttleKeys(username, request.headers.get('cf-connecting-ip'));
+  const wait = await lockedFor(db, keys);
+  if (wait > 0) throw new HttpError(429, `Too many tries. Wait ${Math.ceil(wait / 60000)} minute${wait > 60000 ? 's' : ''} and try again.`);
+  const user = username ? await db.prepare('SELECT * FROM portal_users WHERE username = ?').bind(username).first() : null;
+  let ok = false;
+  if (user && !user.disabled) ok = await verifyPassword(password, user.password_salt, user.password_hash);
+  else await derive(password, new Uint8Array(16)); // same time taken whether or not the name exists
+  if (!ok) {
+    await recordFailure(db, keys);
+    throw new HttpError(401, 'That username and password don’t match.');
+  }
+  await db.prepare('DELETE FROM portal_login_attempts WHERE key = ?').bind(keys[0].key).run();
+  const token = b64url(crypto.getRandomValues(new Uint8Array(32)));
+  const remember = !!data.remember;
+  const expiresAt = Date.now() + (remember ? REMEMBER_MS : SESSION_MS);
+  await db.batch([
+    db.prepare('INSERT INTO portal_sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)').bind(await sha256(token), user.id, expiresAt, Date.now()),
+    db.prepare("UPDATE portal_users SET last_login_at = datetime('now') WHERE id = ?").bind(user.id),
+    db.prepare('DELETE FROM portal_sessions WHERE expires_at < ?').bind(Date.now()),
+  ]);
+  return json({ ok: true, must_change_password: !!user.must_change_password }, 200, { 'set-cookie': sessionCookie(token, expiresAt, remember) });
+}
+
+async function logout(request, db) {
+  const token = getCookie(request, SESSION_COOKIE);
+  if (token) await db.prepare('DELETE FROM portal_sessions WHERE token_hash = ?').bind(await sha256(token)).run();
+  return json({ ok: true }, 200, { 'set-cookie': clearCookie });
+}
+
+async function changeOwnPassword(request, db, user) {
+  const data = await body(request);
+  const current = String(data.current || ''), next = String(data.password || '');
+  if (!(await verifyPassword(current, user.password_salt, user.password_hash))) throw new HttpError(400, 'Your current password isn’t right.');
+  if (current === next) throw new HttpError(400, 'Choose a new password, different from the current one.');
+  const { salt, hash } = await hashPassword(next);
+  // sign out everywhere else, keep this browser signed in
+  const keep = await sha256(getCookie(request, SESSION_COOKIE) || '');
+  await db.batch([
+    db.prepare('UPDATE portal_users SET password_salt = ?, password_hash = ?, must_change_password = 0 WHERE id = ?').bind(salt, hash, user.id),
+    db.prepare('DELETE FROM portal_sessions WHERE user_id = ? AND token_hash <> ?').bind(user.id, keep),
+  ]);
+  return json({ ok: true });
+}
+
+// The portal pages themselves: signed-in people only.
+async function guardPortal(request, env, url) {
+  // styles, scripts and images hold no club data (that all comes from /api), and the sign-in page uses the styles
+  if (/\.(css|js|png|svg|ico|woff2)$/.test(url.pathname)) return env.ASSETS.fetch(request);
+  const user = await currentUser(request, env.DB);
+  if (!user) {
+    const next = url.pathname + url.search;
+    return Response.redirect(`${url.origin}/login/?next=${encodeURIComponent(next)}`, 302);
+  }
+  const res = await env.ASSETS.fetch(request);
+  const out = new Response(res.body, res);
+  out.headers.set('cache-control', 'no-store');
+  out.headers.set('x-robots-tag', 'noindex');
+  return out;
+}
+
+// Which permission each change needs. Reading anything needs 'view'.
+function needed(method, a) {
+  if (method === 'GET' || a === 'match') return 'view';
+  if (a === 'people') return 'people';
+  return 'edit';
+}
+
+async function log(db, ctx, action, targetType, targetId, summary) {
+  await db.prepare('INSERT INTO activity (user_id, user_name, action, target_type, target_id, summary) VALUES (?, ?, ?, ?, ?, ?)')
+    .bind(ctx.user ? ctx.user.id : null, ctx.name || 'Unknown', action, targetType || '', targetId ?? null, String(summary || '').slice(0, 500)).run();
+}
+
+const personName = (u) => `${u.first_name || ''} ${u.last_name || ''}`.trim() || u.username;
+
 async function route(request, env, url) {
   const db = env.DB;
   const parts = url.pathname.replace(/^\/api\//, '').split('/').filter(Boolean);
   const method = request.method;
   const [a, b, c] = parts;
 
+  // changes must come from the portal page itself (blocks other sites posting with your cookie)
+  if (method !== 'GET' && !sameOrigin(request, url)) throw new HttpError(403, 'Request blocked.');
+
+  if (a === 'login' && method === 'POST') return login(request, db);
+  if (a === 'logout' && method === 'POST') return logout(request, db);
+
+  const user = await currentUser(request, db);
+  if (!user) throw new HttpError(401, 'Please sign in.');
+  const perms = ROLES[user.role]?.can || [];
+  const ctx = { user, name: personName(user), can: (p) => perms.includes(p) };
+
+  if (a === 'me' && method === 'GET') return json(me(user));
+  if (a === 'account' && b === 'password' && method === 'POST') return changeOwnPassword(request, db, user);
+  if (user.must_change_password) throw new HttpError(403, 'Change your temporary password first.');
+
+  const need = needed(method, a);
+  if (!ctx.can(need)) throw new HttpError(403, `${ROLES[user.role]?.label || 'Your role'} accounts can’t make changes. Ask the manager.`);
+
+  if (a === 'people') {
+    if (!ctx.can('people')) throw new HttpError(403, 'Only a manager can see accounts.');
+    if (!b && method === 'GET') return json(await listPeople(db));
+    if (!b && method === 'POST') return json(await addPerson(db, ctx, await body(request)), 201);
+    if (b && !c && method === 'PUT') return json(await updatePerson(db, ctx, toId(b), await body(request)));
+    if (b && c === 'password' && method === 'POST') return json(await resetPassword(db, ctx, toId(b), await body(request)));
+  }
+  if (a === 'activity' && method === 'GET') return json(await listActivity(db, url.searchParams));
+
   if (a === 'summary' && method === 'GET') return json(await summary(db));
   if (a === 'clubs' && !b && method === 'GET') return json(await clubs(db));
-  if (a === 'clubs' && !b && method === 'POST') return json(await addClub(db, await body(request)));
+  if (a === 'clubs' && !b && method === 'POST') {
+    const club = await addClub(db, await body(request));
+    await log(db, ctx, 'club.add', 'club', club.id, `Added club ${club.name}`);
+    return json(club);
+  }
 
   if (a === 'bowlers') {
     if (!b && method === 'GET') return json(await listBowlers(db, url.searchParams));
-    if (!b && method === 'POST') return json(await saveBowler(db, null, await body(request)), 201);
+    if (!b && method === 'POST') return json(await saveBowler(db, null, await body(request), ctx), 201);
     const id = toId(b);
     if (!c && method === 'GET') return json(await getBowler(db, id));
-    if (!c && method === 'PUT') return json(await saveBowler(db, id, await body(request)));
+    if (!c && method === 'PUT') return json(await saveBowler(db, id, await body(request), ctx));
   }
 
   if (a === 'tournaments') {
     if (!b && method === 'GET') return json(await listTournaments(db));
     const year = toYear(b);
     if (!c && method === 'GET') return json(await getTournament(db, year));
-    if (!c && method === 'PUT') return json(await saveTournament(db, year, await body(request)));
-    if (c === 'results' && method === 'POST') return json(await addResults(db, year, await body(request)));
+    if (!c && method === 'PUT') return json(await saveTournament(db, year, await body(request), ctx));
+    if (c === 'results' && method === 'POST') return json(await addResults(db, year, await body(request), ctx));
   }
 
   if (a === 'results' && b) {
     const id = toId(b);
-    if (method === 'PUT') return json(await updateResult(db, id, await body(request)));
-    if (method === 'DELETE') return json(await deleteResult(db, id));
+    if (method === 'PUT') return json(await updateResult(db, id, await body(request), ctx));
+    if (method === 'DELETE') return json(await deleteResult(db, id, ctx));
   }
 
   if (a === 'unmatched' && b) {
     const id = toId(b);
-    if (c === 'resolve' && method === 'POST') return json(await resolveUnmatched(db, id, await body(request)));
+    if (c === 'resolve' && method === 'POST') return json(await resolveUnmatched(db, id, await body(request), ctx));
+    if (c === 'new-bowler' && method === 'POST') return json(await unmatchedToNewBowler(db, id, await body(request), ctx));
     if (!c && method === 'DELETE') {
+      const u = await db.prepare('SELECT year, name, total FROM unmatched_results WHERE id = ?').bind(id).first();
       await db.prepare('DELETE FROM unmatched_results WHERE id = ?').bind(id).run();
+      if (u) await log(db, ctx, 'scores.remove_unmatched', 'tournament', u.year, `Removed unmatched ${u.year} score for “${u.name}” (total ${u.total ?? '—'})`);
       return json({ ok: true });
     }
   }
@@ -89,16 +304,128 @@ async function route(request, env, url) {
     if (b === 'summary' && method === 'GET') return json(await cleanupSummary(db));
     if (b === 'next' && method === 'GET') return json(await cleanupNext(db, url.searchParams));
     if (b === 'next-gg' && method === 'GET') return json(await nextFreeGg(db));
-    if (b === 'not-duplicates' && method === 'POST') return json(await markNotDuplicates(db, await body(request)));
+    if (b === 'not-duplicates' && method === 'POST') return json(await markNotDuplicates(db, await body(request), ctx));
   }
-  if (a === 'merge' && method === 'POST') return json(await mergeBowlers(db, await body(request)));
-  if (a === 'unmatched' && b && c === 'new-bowler' && method === 'POST') return json(await unmatchedToNewBowler(db, toId(b), await body(request)));
+  if (a === 'merge' && method === 'POST') return json(await mergeBowlers(db, await body(request), ctx));
 
   if (a === 'match' && method === 'POST') return json(await matchNames(db, await body(request)));
   if (a === 'averages' && method === 'GET') return json(await averagesList(db));
-  if (a === 'setup' && b === 'seed' && method === 'POST') return json(await seed(db, await body(request)));
+  if (a === 'setup' && b === 'seed' && method === 'POST') {
+    if (!ctx.can('people')) throw new HttpError(403, 'Only a manager can load the old spreadsheets.');
+    return json(await seed(db, await body(request)));
+  }
 
   throw new HttpError(404, 'Not found.');
+}
+
+// ---------- people (manager only) ----------
+
+function me(user) {
+  return {
+    user: { id: user.id, username: user.username, name: personName(user), first_name: user.first_name, last_name: user.last_name,
+      email: user.email, title: user.title, role: user.role, must_change_password: !!user.must_change_password },
+    can: ROLES[user.role]?.can || [],
+    roles: ROLES,
+    min_password: MIN_PASSWORD,
+  };
+}
+
+async function listPeople(db) {
+  const { results } = await db.prepare(
+    `SELECT id, username, first_name, last_name, email, title, role, must_change_password, disabled, created_at, last_login_at,
+            (SELECT count(*) FROM activity a WHERE a.user_id = p.id) AS changes
+     FROM portal_users p ORDER BY p.disabled, p.first_name COLLATE NOCASE, p.last_name COLLATE NOCASE`
+  ).all();
+  return results;
+}
+
+function personFields(data) {
+  const out = {
+    first_name: String(data.first_name ?? '').trim().slice(0, 80),
+    last_name: String(data.last_name ?? '').trim().slice(0, 80),
+    email: String(data.email ?? '').trim().toLowerCase().slice(0, 200),
+    title: String(data.title ?? '').trim().slice(0, 100),
+    role: String(data.role ?? ''),
+  };
+  if (!out.first_name) throw new HttpError(400, 'Enter their first name.');
+  if (out.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(out.email)) throw new HttpError(400, 'That email address doesn’t look right.');
+  if (!ROLES[out.role]) throw new HttpError(400, 'Pick a role.');
+  return out;
+}
+
+async function addPerson(db, ctx, data) {
+  const f = personFields(data);
+  const username = String(data.username ?? '').trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9._-]{2,63}$/.test(username)) throw new HttpError(400, 'Usernames are 3–64 letters, numbers, dots, dashes or underscores (no spaces).');
+  const taken = await db.prepare('SELECT id FROM portal_users WHERE username = ?').bind(username).first();
+  if (taken) throw new HttpError(409, `The username “${username}” is already taken.`);
+  const { salt, hash } = await hashPassword(String(data.password ?? ''));
+  const row = await db.prepare(
+    `INSERT INTO portal_users (username, first_name, last_name, email, title, role, password_salt, password_hash, must_change_password)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1) RETURNING id`
+  ).bind(username, f.first_name, f.last_name, f.email, f.title, f.role, salt, hash).first();
+  await log(db, ctx, 'person.add', 'person', row.id, `Added ${f.first_name} ${f.last_name} (${username}) as ${ROLES[f.role].label}${f.title ? `, ${f.title}` : ''}`);
+  return db.prepare('SELECT id, username, first_name, last_name, email, title, role, disabled FROM portal_users WHERE id = ?').bind(row.id).first();
+}
+
+async function updatePerson(db, ctx, id, data) {
+  const before = await db.prepare('SELECT * FROM portal_users WHERE id = ?').bind(id).first();
+  if (!before) throw new HttpError(404, 'Account not found.');
+  const f = personFields(data);
+  const disabled = data.disabled ? 1 : 0;
+  if (id === ctx.user.id && (disabled || f.role !== 'manager')) throw new HttpError(400, 'You can’t turn off or demote your own account. Ask another manager.');
+  if (before.role === 'manager' && !before.disabled && (f.role !== 'manager' || disabled)) {
+    const managers = (await db.prepare("SELECT count(*) AS n FROM portal_users WHERE role = 'manager' AND disabled = 0").first()).n;
+    if (managers <= 1) throw new HttpError(409, 'This is the only manager. Make someone else a manager first.');
+  }
+  const accessChanged = before.role !== f.role || before.disabled !== disabled;
+  await db.batch([
+    db.prepare('UPDATE portal_users SET first_name = ?, last_name = ?, email = ?, title = ?, role = ?, disabled = ? WHERE id = ?')
+      .bind(f.first_name, f.last_name, f.email, f.title, f.role, disabled, id),
+    // a changed role or turned-off account signs them out everywhere
+    ...(accessChanged ? [db.prepare('DELETE FROM portal_sessions WHERE user_id = ?').bind(id)] : []),
+  ]);
+  const ch = [];
+  if (personName(before) !== `${f.first_name} ${f.last_name}`.trim()) ch.push(`name to ${f.first_name} ${f.last_name}`.trim());
+  if (before.email !== f.email) ch.push('email');
+  if (before.title !== f.title) ch.push(`title to “${f.title}”`);
+  if (before.role !== f.role) ch.push(`role ${ROLES[before.role]?.label} → ${ROLES[f.role].label}`);
+  if (before.disabled !== disabled) ch.push(disabled ? 'turned off sign-in' : 'turned sign-in back on');
+  if (ch.length) await log(db, ctx, 'person.update', 'person', id, `${personName(before)}: ${ch.join(', ')}`);
+  return { ok: true };
+}
+
+async function resetPassword(db, ctx, id, data) {
+  const target = await db.prepare('SELECT * FROM portal_users WHERE id = ?').bind(id).first();
+  if (!target) throw new HttpError(404, 'Account not found.');
+  if (id === ctx.user.id) throw new HttpError(400, 'Use “Change password” in your account menu for your own password.');
+  const pw = String(data.password ?? '');
+  if (await verifyPassword(pw, target.password_salt, target.password_hash)) throw new HttpError(400, 'Choose a temporary password different from their current one.');
+  const { salt, hash } = await hashPassword(pw);
+  await db.batch([
+    db.prepare('UPDATE portal_users SET password_salt = ?, password_hash = ?, must_change_password = 1 WHERE id = ?').bind(salt, hash, id),
+    db.prepare('DELETE FROM portal_sessions WHERE user_id = ?').bind(id),
+  ]);
+  await log(db, ctx, 'person.password_reset', 'person', id, `Set a temporary password for ${personName(target)}`);
+  return { ok: true };
+}
+
+async function listActivity(db, params) {
+  const where = [];
+  const binds = [];
+  const type = params.get('type');
+  const target = intOrNull(params.get('target'));
+  if (type) { where.push('target_type = ?'); binds.push(type); }
+  if (target != null) { where.push('target_id = ?'); binds.push(target); }
+  const user = intOrNull(params.get('user'));
+  if (user) { where.push('user_id = ?'); binds.push(user); }
+  const before = intOrNull(params.get('before'));
+  if (before) { where.push('id < ?'); binds.push(before); }
+  const limit = Math.min(200, Math.max(1, intOrNull(params.get('limit')) || 50));
+  const { results } = await db.prepare(
+    `SELECT * FROM activity ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id DESC LIMIT ?`
+  ).bind(...binds, limit + 1).all();
+  return { items: results.slice(0, limit), more: results.length > limit };
 }
 
 function toId(v) {
@@ -285,13 +612,16 @@ function cleanBowler(data) {
   return out;
 }
 
-async function saveBowler(db, id, data) {
+async function saveBowler(db, id, data, ctx, opts = {}) {
   const fields = cleanBowler(data);
   if (!id && !fields.first_name && !fields.last_name) throw new HttpError(400, 'A name is required.');
   const stmts = [];
+  const isNew = !id;
+  let before = null, beforeYears = [];
   if (id) {
-    const exists = await db.prepare('SELECT id FROM bowlers WHERE id = ?').bind(id).first();
-    if (!exists) throw new HttpError(404, 'Bowler not found.');
+    before = await db.prepare('SELECT * FROM bowlers WHERE id = ?').bind(id).first();
+    if (!before) throw new HttpError(404, 'Bowler not found.');
+    beforeYears = (await db.prepare('SELECT year FROM bowler_years WHERE bowler_id = ?').bind(id).all()).results.map((r) => r.year);
     const keys = Object.keys(fields);
     if (keys.length) {
       stmts.push(db.prepare(
@@ -319,6 +649,30 @@ async function saveBowler(db, id, data) {
   }
   if (stmts.length) await db.batch(stmts);
   await refreshConflicts(db);
+  if (ctx && !opts.quiet) {
+    const name = `${fields.first_name ?? before?.first_name ?? ''} ${fields.last_name ?? before?.last_name ?? ''}`.trim();
+    if (isNew) {
+      await log(db, ctx, 'bowler.add', 'bowler', id, `Added ${name}${fields.gg_number ? ` #${fields.gg_number}` : ''}`);
+    } else {
+      const show = (k, v) => (v === null || v === undefined || v === '' ? '(blank)' : k === 'original_member' ? (v ? 'yes' : 'no') : String(v));
+      const parts = [];
+      for (const k of Object.keys(fields)) {
+        if (String(before[k] ?? '') === String(fields[k] ?? '')) continue;
+        if (k === 'review_note' && !fields[k]) { parts.push('marked as checked'); continue; }
+        if (['notes', 'address', 'email', 'phone', 'review_note'].includes(k)) parts.push(FIELD_LABELS[k]);
+        else if (k === 'club_id') parts.push('club');
+        else parts.push(`${FIELD_LABELS[k]} ${show(k, before[k])} → ${show(k, fields[k])}`);
+      }
+      if (Array.isArray(data.years)) {
+        const now = [...new Set(data.years.map((y) => Number(typeof y === 'object' ? y.year : y)))];
+        const added = now.filter((y) => !beforeYears.includes(y)).sort();
+        const removed = beforeYears.filter((y) => !now.includes(y)).sort();
+        if (added.length) parts.push(`years bowled +${added.join(', +')}`);
+        if (removed.length) parts.push(`years bowled −${removed.join(', −')}`);
+      }
+      if (parts.length) await log(db, ctx, 'bowler.update', 'bowler', id, `${name}: ${parts.join('; ')}`);
+    }
+  }
   return getBowler(db, id);
 }
 
@@ -381,13 +735,14 @@ async function getTournament(db, year) {
   };
 }
 
-async function saveTournament(db, year, data) {
+async function saveTournament(db, year, data, ctx) {
   const v = (k) => String(data[k] ?? '').trim();
   await db.prepare(
     `INSERT INTO tournaments (year, location, dates, events, divisions, notes) VALUES (?, ?, ?, ?, ?, ?)
      ON CONFLICT(year) DO UPDATE SET location = excluded.location, dates = excluded.dates, events = excluded.events,
        divisions = excluded.divisions, notes = excluded.notes`
   ).bind(year, v('location'), v('dates'), v('events') || 'Event 1, Event 2, Event 3', v('divisions'), v('notes')).run();
+  if (ctx) await log(db, ctx, 'tournament.update', 'tournament', year, `Updated ${year} details${v('location') ? `: ${v('location')}` : ''}`);
   return getTournament(db, year);
 }
 
@@ -402,7 +757,7 @@ function resultValues(row) {
 
 // Save standings rows. Each row: { bowler_id, event1, event2, event3, total, placing, award }
 // or { name, ... } with no bowler_id to park it in the unmatched list.
-async function addResults(db, year, data) {
+async function addResults(db, year, data, ctx, opts = {}) {
   const rows = Array.isArray(data.rows) ? data.rows : [];
   if (!rows.length) throw new HttpError(400, 'No rows to save.');
   if (rows.length > 2000) throw new HttpError(400, 'Too many rows in one upload.');
@@ -427,32 +782,50 @@ async function addResults(db, year, data) {
     }
   }
   if (stmts.length > 1) await db.batch(stmts);
+  if (ctx && !opts.quiet) {
+    await log(db, ctx, 'scores.upload', 'tournament', year,
+      `Saved ${saved} score${saved === 1 ? '' : 's'} to ${year}${parked ? `; ${parked} left without a bowler` : ''}${data.file ? ` from ${String(data.file).slice(0, 80)}` : ''}`);
+  }
   return { saved, parked };
 }
 
-async function updateResult(db, id, data) {
+async function updateResult(db, id, data, ctx) {
   const vals = resultValues(data);
+  const old = await db.prepare(
+    'SELECT r.*, b.first_name, b.last_name FROM results r JOIN bowlers b ON b.id = r.bowler_id WHERE r.id = ?'
+  ).bind(id).first();
+  if (!old) throw new HttpError(404, 'Result not found.');
   await db.prepare(
     'UPDATE results SET event1 = ?, event2 = ?, event3 = ?, total = ?, placing = ?, award = ? WHERE id = ?'
   ).bind(...vals, id).run();
+  const names = ['Event 1', 'Event 2', 'Event 3', 'total', 'placing', 'award'];
+  const cols = ['event1', 'event2', 'event3', 'total', 'placing', 'award'];
+  const parts = cols.map((c, i) => (String(old[c] ?? '') === String(vals[i] ?? '') ? null : `${names[i]} ${old[c] ?? '(blank)'} → ${vals[i] === '' || vals[i] == null ? '(blank)' : vals[i]}`)).filter(Boolean);
+  if (ctx && parts.length) await log(db, ctx, 'scores.update', 'bowler', old.bowler_id, `${old.first_name} ${old.last_name}, ${old.year}: ${parts.join('; ')}`);
   return db.prepare('SELECT * FROM results WHERE id = ?').bind(id).first();
 }
 
-async function deleteResult(db, id) {
-  const r = await db.prepare('SELECT bowler_id, year FROM results WHERE id = ?').bind(id).first();
+async function deleteResult(db, id, ctx) {
+  const r = await db.prepare(
+    'SELECT r.*, b.first_name, b.last_name FROM results r JOIN bowlers b ON b.id = r.bowler_id WHERE r.id = ?'
+  ).bind(id).first();
   if (!r) throw new HttpError(404, 'Result not found.');
   await db.prepare('DELETE FROM results WHERE id = ?').bind(id).run();
+  if (ctx) await log(db, ctx, 'scores.delete', 'bowler', r.bowler_id,
+    `Deleted ${r.first_name} ${r.last_name}’s ${r.year} scores (${[r.event1, r.event2, r.event3].map((x) => x ?? '—').join(', ')}; total ${r.total ?? '—'})`);
   return { ok: true };
 }
 
-async function resolveUnmatched(db, id, data) {
+async function resolveUnmatched(db, id, data, ctx) {
   const u = await db.prepare('SELECT * FROM unmatched_results WHERE id = ?').bind(id).first();
   if (!u) throw new HttpError(404, 'Already handled.');
   const bowlerId = toId(data.bowler_id);
-  const b = await db.prepare('SELECT id FROM bowlers WHERE id = ?').bind(bowlerId).first();
+  const b = await db.prepare('SELECT id, first_name, last_name, gg_number FROM bowlers WHERE id = ?').bind(bowlerId).first();
   if (!b) throw new HttpError(404, 'Bowler not found.');
-  await addResults(db, u.year, { rows: [{ bowler_id: bowlerId, event1: u.event1, event2: u.event2, event3: u.event3, total: u.total }] });
+  await addResults(db, u.year, { rows: [{ bowler_id: bowlerId, event1: u.event1, event2: u.event2, event3: u.event3, total: u.total }] }, ctx, { quiet: true });
   await db.prepare('DELETE FROM unmatched_results WHERE id = ?').bind(id).run();
+  if (ctx) await log(db, ctx, 'scores.match', 'bowler', bowlerId,
+    `Gave the ${u.year} score for “${u.name}” (total ${u.total ?? '—'}) to ${b.first_name} ${b.last_name}${b.gg_number ? ` #${b.gg_number}` : ''}`);
   return { ok: true };
 }
 
@@ -698,7 +1071,7 @@ async function nextFreeGg(db) {
   return { gg_number: (r.m || 0) + 1 };
 }
 
-async function markNotDuplicates(db, data) {
+async function markNotDuplicates(db, data, ctx) {
   const ids = [...new Set((data.ids || []).map(Number).filter((n) => Number.isInteger(n) && n > 0))].sort((x, y) => x - y);
   if (ids.length < 2) throw new HttpError(400, 'Pick at least two bowlers.');
   const stmts = [];
@@ -706,13 +1079,17 @@ async function markNotDuplicates(db, data) {
     stmts.push(db.prepare('INSERT OR IGNORE INTO not_duplicates (bowler_a, bowler_b) VALUES (?, ?)').bind(ids[i], ids[j]));
   }
   await db.batch(stmts);
+  if (ctx) {
+    const { results: ppl } = await db.prepare(`SELECT id, first_name, last_name, gg_number FROM bowlers WHERE id IN (${ids.map(() => '?').join(',')})`).bind(...ids).all();
+    await log(db, ctx, 'bowler.not_duplicate', 'bowler', ids[0], `Marked as different people: ${ppl.map((p) => `${p.first_name} ${p.last_name} #${p.gg_number ?? '?'}`).join(', ')}`);
+  }
   return { ok: true };
 }
 
 // Combine two records for the same person. `keep` stays; `remove` is folded into it and deleted.
 // Blank fields on the kept record are filled from the other; years and scores are combined
 // (where both have scores for the same year, the kept record's scores win).
-async function mergeBowlers(db, data) {
+async function mergeBowlers(db, data, ctx) {
   const keep = toId(data.keep), remove = toId(data.remove);
   if (keep === remove) throw new HttpError(400, 'Pick two different bowlers.');
   const [kr, rr] = await db.batch([
@@ -761,11 +1138,13 @@ async function mergeBowlers(db, data) {
   });
   if (fix.length) await db.batch(fix);
   await refreshConflicts(db);
+  if (ctx) await log(db, ctx, 'bowler.merge', 'bowler', keep,
+    `Merged ${r.first_name} ${r.last_name} #${r.gg_number ?? '?'} (${r.id}) into ${k.first_name} ${k.last_name} #${k.gg_number ?? '?'}`);
   return getBowler(db, keep);
 }
 
 // A score whose bowler isn't in the records yet: create her and attach the score.
-async function unmatchedToNewBowler(db, id, data) {
+async function unmatchedToNewBowler(db, id, data, ctx) {
   const u = await db.prepare('SELECT * FROM unmatched_results WHERE id = ?').bind(id).first();
   if (!u) throw new HttpError(404, 'Already handled.');
   const words = String(u.name).trim().split(/\s+/);
@@ -776,7 +1155,7 @@ async function unmatchedToNewBowler(db, id, data) {
     club_id: intOrNull(data.club_id),
     status: 'active',
   };
-  const created = await saveBowler(db, null, fields);
-  await resolveUnmatched(db, id, { bowler_id: created.bowler.id });
+  const created = await saveBowler(db, null, fields, ctx);
+  await resolveUnmatched(db, id, { bowler_id: created.bowler.id }, ctx);
   return { bowler_id: created.bowler.id };
 }
