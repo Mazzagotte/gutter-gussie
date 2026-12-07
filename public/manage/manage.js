@@ -54,7 +54,57 @@
     $$('[data-nav]', document).forEach((a) => a.classList.toggle('on', a.dataset.nav === name));
   }
 
+  // Tabs: tabsHtml() draws the buttons, panels are <section role="tabpanel" data-tab="key">.
+  // The open tab is remembered per page type, so saving or coming back keeps you where you were.
+  const tabMemory = {};
+  function tabsHtml(group, items, fallback) {
+    const active = items.some((t) => t.key === tabMemory[group]) ? tabMemory[group] : fallback || items[0].key;
+    tabMemory[group] = active;
+    return `<div class="tabs" role="tablist" data-group="${group}">${items.map((t) => `
+      <button type="button" role="tab" id="tab-${group}-${t.key}" data-tab="${t.key}" aria-selected="${t.key === active}"
+        aria-controls="panel-${group}-${t.key}">${t.label}${t.n != null && t.n !== '' ? ` <span class="n ${t.warn ? 'red' : ''}">${fmtNum(t.n)}</span>` : ''}</button>`).join('')}</div>`;
+  }
+  function panel(group, key, html) {
+    const open = tabMemory[group] === key;
+    return `<section role="tabpanel" id="panel-${group}-${key}" data-group="${group}" data-tab="${key}" aria-labelledby="tab-${group}-${key}"${open ? '' : ' hidden'}>${html}</section>`;
+  }
+  function wireTabs(group, onShow) {
+    const bar = $(`.tabs[data-group="${group}"]`);
+    if (!bar) return;
+    const show = (key) => {
+      tabMemory[group] = key;
+      $$('[role=tab]', bar).forEach((b) => b.setAttribute('aria-selected', String(b.dataset.tab === key)));
+      $$(`[role=tabpanel][data-group="${group}"]`).forEach((p) => { p.hidden = p.dataset.tab !== key; });
+      fitBoxes();
+      if (onShow) onShow(key);
+    };
+    bar.addEventListener('click', (e) => { const b = e.target.closest('[role=tab]'); if (b) show(b.dataset.tab); });
+    bar.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+      const tabs = $$('[role=tab]', bar);
+      const i = tabs.findIndex((t) => t.dataset.tab === tabMemory[group]);
+      const next = tabs[(i + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+      next.focus(); show(next.dataset.tab);
+    });
+    return show;
+  }
+
+  // Long tables scroll inside their box, sized to end at the bottom of the window.
+  function fitBoxes() {
+    const phone = window.innerWidth <= 760;
+    $$('.table-wrap.scroll').forEach((el) => {
+      if (el.offsetParent === null) return; // hidden tab
+      el.style.maxHeight = '';
+      const top = el.getBoundingClientRect().top + window.scrollY;
+      // room taken by anything below the box (a note, the page's bottom padding)
+      const below = (app.getBoundingClientRect().bottom + window.scrollY) - (top + el.offsetHeight);
+      el.style.maxHeight = `${Math.max(phone ? 380 : 260, window.innerHeight - top - below - 6)}px`;
+    });
+  }
+  window.addEventListener('resize', fitBoxes);
+
   // ---------- router ----------
+  let lastPath = null;
   async function render() {
     const hash = location.hash.replace(/^#\/?/, '');
     const path = hash.split('?')[0];
@@ -73,6 +123,9 @@
     } catch (err) {
       app.innerHTML = `<div class="note red">${esc(err.message)}</div>`;
     }
+    if (path !== lastPath) window.scrollTo(0, 0);
+    lastPath = path;
+    fitBoxes();
     // move focus to the page for screen readers, but never steal it from a box someone is typing in
     if (!app.contains(document.activeElement)) app.focus({ preventScroll: true });
   }
@@ -84,7 +137,7 @@
     const s = await api('summary');
     if (!s.bowlers) return renderSeed();
     app.innerHTML = `
-      <h1>Overview</h1>
+      <div class="pagehead"><div class="title"><h1>Overview</h1></div></div>
       <div class="cards">
         <a class="stat" href="#/bowlers"><b>${fmtNum(s.bowlers)}</b>Bowlers on record</a>
         ${s.latest_year ? `<a class="stat" href="#/tournament/${s.latest_year}"><b>${fmtNum(s.bowled_latest_year)}</b>Bowled in ${s.latest_year}</a>` : ''}
@@ -93,9 +146,9 @@
         <a class="stat ${s.unmatched_results ? 'warn' : ''}" href="#/cleanup/unmatched"><b>${fmtNum(s.unmatched_results)}</b>Tournament scores without a bowler</a>
       </div>
       <div class="card">
-        <h2>Find a bowler</h2>
+        <h2 style="margin-bottom:8px">Find a bowler</h2>
         <form id="quick" class="row">
-          <input name="q" placeholder="Name, GG# or USBC #" style="max-width:420px" autofocus>
+          <input name="q" placeholder="Name, GG# or USBC #" style="max-width:420px" autofocus aria-label="Find a bowler">
           <button>Search</button>
           <a class="btn ghost" href="#/bowler/new">Add a bowler</a>
         </form>
@@ -164,7 +217,7 @@
     const flag = query.get('flag') || '';
     let page = Number(query.get('page') || 1);
     app.innerHTML = `
-      <div class="spread"><h1>Bowlers</h1><a class="btn" href="#/bowler/new">Add a bowler</a></div>
+      <div class="pagehead"><div class="title"><h1>Bowlers</h1></div><a class="btn" href="#/bowler/new">Add a bowler</a></div>
       <form id="filters" class="search" autocomplete="off">
         <input name="q" type="search" value="${esc(q)}" placeholder="Name, previous name, GG# or USBC #" aria-label="Search bowlers">
         <select name="club" aria-label="Club">${clubOptions(club, 'All clubs')}</select>
@@ -180,15 +233,15 @@
         </select>
       </form>
       <div id="flagnote"></div>
-      <p class="muted small" id="count" aria-live="polite">Searching…</p>
-      <div class="table-wrap"><table>
-        <thead><tr><th class="num">GG#</th><th>Name</th><th>Club</th><th>Status</th><th class="num">Years bowled</th><th class="num">Last bowled</th><th></th></tr></thead>
-        <tbody id="rows"></tbody></table></div>
-      <div class="pager">
-        <button type="button" class="ghost small" id="prev">← Previous</button>
-        <span class="muted small" id="pageinfo"></span>
-        <button type="button" class="ghost small" id="next">Next →</button>
-      </div>`;
+      <div class="spread" style="margin-bottom:6px"><span class="muted small" id="count" aria-live="polite">Searching…</span>
+        <div class="pager">
+          <button type="button" class="ghost small" id="prev">← Previous</button>
+          <span class="muted small" id="pageinfo"></span>
+          <button type="button" class="ghost small" id="next">Next →</button>
+        </div></div>
+      <div class="table-wrap scroll" id="listbox"><table>
+        <thead><tr><th class="num">GG#</th><th>Name</th><th class="hide-sm">Club</th><th>Status</th><th class="num">Years</th><th class="num">Last</th><th></th></tr></thead>
+        <tbody id="rows"></tbody></table></div>`;
 
     const f = $('#filters');
     let latest = 0;
@@ -216,7 +269,7 @@
           <tr class="click" data-id="${b.id}">
             <td class="num">${esc(b.gg_number ?? '')}${b.gg_conflict ? ' <span class="tag red">shared</span>' : ''}</td>
             <td><a href="#/bowler/${b.id}">${esc(b.last_name)}, ${esc(b.first_name)}</a>${b.previous_names ? ` <span class="muted small">(${esc(b.previous_names)})</span>` : ''}</td>
-            <td>${esc(b.club || '')}</td>
+            <td class="hide-sm">${esc(b.club || '')}</td>
             <td>${statusTag(b.status)}</td>
             <td class="num">${b.years_bowled || ''}</td>
             <td class="num">${b.last_year || ''}</td>
@@ -225,6 +278,8 @@
       $('#pageinfo').textContent = `Page ${page} of ${pages}`;
       $('#prev').disabled = page <= 1;
       $('#next').disabled = page >= pages;
+      $('#listbox').scrollTop = 0;
+      fitBoxes();
     };
 
     let timer;
@@ -234,8 +289,8 @@
       timer = setTimeout(load, e.target.name === 'q' ? 250 : 0);
     });
     f.addEventListener('submit', (e) => { e.preventDefault(); clearTimeout(timer); page = 1; load(); });
-    $('#prev').addEventListener('click', () => { page = Math.max(1, page - 1); load(); window.scrollTo(0, 0); });
-    $('#next').addEventListener('click', () => { page += 1; load(); window.scrollTo(0, 0); });
+    $('#prev').addEventListener('click', () => { page = Math.max(1, page - 1); load(); });
+    $('#next').addEventListener('click', () => { page += 1; load(); });
     $('#rows').addEventListener('click', (e) => {
       const tr = e.target.closest('tr.click');
       if (tr && e.target.tagName !== 'A') location.hash = `#/bowler/${tr.dataset.id}`;
@@ -256,93 +311,110 @@
       : await api(`bowlers/${id}`);
     const b = data.bowler;
     let years = data.years.map((y) => ({ year: y.year, uncertain: y.uncertain }));
-    const f = (name, label, opts = {}) => `
-      <div class="field ${opts.wide ? 'wide' : ''}"><label for="f-${name}">${label}</label>
-        <input id="f-${name}" name="${name}" value="${esc(b[name] ?? '')}" ${opts.type ? `type="${opts.type}"` : ''} ${opts.ph ? `placeholder="${esc(opts.ph)}"` : ''}></div>`;
     const avg = data.average;
-
     const queueLeft = inQueue ? (await api('cleanup/summary')).review : 0;
+    const f = (name, label, opts = {}) => `
+      <div class="field ${opts.cls || ''}"><label for="f-${name}">${label}</label>
+        <input id="f-${name}" name="${name}" value="${esc(b[name] ?? '')}"${opts.type ? ` type="${opts.type}"` : ''}${opts.ph ? ` placeholder="${esc(opts.ph)}"` : ''}${opts.extra || ''}></div>`;
+    const lastYear = years.length ? years[years.length - 1].year : null;
+    const yearsBowled = Math.max(years.length, b.legacy_years_bowled || 0);
+
+    const tabs = [
+      { key: 'profile', label: 'Profile' },
+      { key: 'bowling', label: 'Years &amp; average', n: yearsBowled || '' },
+      ...(isNew ? [] : [{ key: 'scores', label: 'Scores', n: data.results.length || '' }, { key: 'merge', label: 'Merge' }]),
+    ];
+
     app.innerHTML = `
       ${inQueue ? `<div class="queuebar"><span><b>Records to check</b> · ${fmtNum(queueLeft)} left</span>
-        <span class="row"><a class="btn ghost small" href="#/cleanup">Stop</a><button type="button" class="ghost small" id="q-skip">Skip →</button></span></div>`
-        : '<p><a href="javascript:history.back()">← Back</a></p>'}
-      <div class="spread">
-        <h1>${isNew ? 'Add a bowler' : esc(fullName(b))}${b.gg_number ? ` <span class="muted">#${esc(b.gg_number)}</span>` : ''}</h1>
-        <div class="row">${statusTag(b.status)}${b.original_member ? '<span class="tag gold">Original Member</span>' : ''}</div>
-      </div>
-      ${data.same_gg.length ? `<div class="note red">GG# ${esc(b.gg_number)} is also on: ${data.same_gg.map((o) => `<a href="#/bowler/${o.id}">${esc(fullName(o))}</a> (${esc(o.club || 'no club')})`).join(', ')}. One of them needs a different number.</div>` : ''}
-      ${b.review_note ? `<div class="note"><b>To check:</b> ${esc(b.review_note)}${inQueue ? '' : ' <button type="button" class="small ghost" id="clear-review" style="margin-left:8px">Mark as checked</button>'}</div>` : ''}
-      <form id="bf">
-        <div class="two">
-          <div>
-            <div class="card"><h2>Bowler</h2><div class="grid">
-              ${f('first_name', 'First name')}${f('last_name', 'Last name')}
-              ${f('previous_names', 'Previous names', { ph: 'Maiden or earlier names' })}
-              ${f('gg_number', 'Gutter Gussie #', { type: 'number' })}
-              <div class="field"><label for="f-club_id">Club</label><select id="f-club_id" name="club_id">${clubOptions(b.club_id)}</select></div>
-              ${f('usbc_number', 'USBC #', { ph: '1234-56789' })}
-            </div></div>
-            <div class="card"><h2>Contact</h2><div class="grid">
-              ${f('address', 'Street address', { wide: true })}${f('city', 'City')}${f('state', 'State', { ph: 'ID' })}${f('zip', 'ZIP')}
-              ${f('phone', 'Phone', { type: 'tel' })}${f('email', 'Email', { type: 'email' })}
-            </div></div>
-            <div class="card"><h2>Membership</h2><div class="grid">
-              ${f('qualified_date', 'Qualified (year joined)', { ph: 'YYYY-MM-DD or YYYY' })}
-              ${f('qualifying_score', 'Qualifying game / series', { type: 'number' })}
-              <div class="field"><label for="f-status">Status</label><select id="f-status" name="status">
-                ${['', 'active', 'inactive', 'moved', 'deceased'].map((s) => `<option value="${s}"${s === (b.status || '') ? ' selected' : ''}>${STATUS_LABEL[s]}</option>`).join('')}
-              </select></div>
-              ${f('status_note', 'Status note', { ph: 'e.g. deceased March 2, 1997' })}
-              <label class="check"><input type="checkbox" name="original_member" ${b.original_member ? 'checked' : ''}> Original Member (OM)</label>
-              <div class="field wide"><label for="f-notes">Notes</label><textarea id="f-notes" name="notes">${esc(b.notes || '')}</textarea></div>
-            </div></div>
-          </div>
-          <div>
-            <div class="card">
-              <h2>Average</h2>
-              ${avg ? `<div class="avg"><b>${avg.value ?? '—'}</b><span class="tag ${avg.method === '27-game' ? 'green' : 'gold'}">${esc(avg.method)}</span></div>
-                <p class="muted small">${esc(avg.note || '')}</p>` : '<p class="muted small">Shown after saving.</p>'}
-              <div class="grid" style="grid-template-columns:1fr 1fr">
-                ${f('usbc_average', 'USBC average', { type: 'number' })}${f('usbc_average_season', 'Season', { ph: '2025-26' })}
-              </div>
-              <p class="muted small">27-game average (last three years bowled ÷ 27) is used once she has 3 years bowled with scores; until then her USBC average is used.</p>
-            </div>
-            <div class="card">
-              <h2>Years bowled <span class="muted" id="ycount"></span></h2>
-              <div class="years" id="years"></div>
-              <div class="row"><input id="newyear" type="number" placeholder="Add a year" style="max-width:140px"><button type="button" class="ghost small" id="addyear">Add</button></div>
-              <div class="grid" style="margin-top:12px;grid-template-columns:1fr 1fr">
-                ${f('legacy_years_bowled', 'Count from old sheet', { type: 'number' })}
-                ${f('games_200', '# of 200 games', { type: 'number' })}
-              </div>
-              <p class="muted small">Years bowled = the longer of the year list or the old sheet’s count (some early years were never listed).</p>
-            </div>
-          </div>
+        <span class="row"><a class="btn ghost small" href="#/cleanup">Stop</a><button type="button" class="ghost small" id="q-skip">Skip →</button></span></div>` : ''}
+      <div class="pagehead">
+        <div class="title">
+          ${inQueue ? '' : '<a class="crumb" href="javascript:history.back()">← Back</a>'}
+          <h1>${isNew ? 'Add a bowler' : esc(fullName(b))}</h1>
+          ${b.gg_number ? `<span class="gg">#${esc(b.gg_number)}</span>` : ''}
+          ${statusTag(b.status)}${b.original_member ? '<span class="tag gold">Original Member</span>' : ''}
         </div>
-        <div class="row" style="margin-bottom:24px"><button>${isNew ? 'Add bowler' : inQueue ? 'Save, mark as checked & next →' : 'Save changes'}</button><span class="muted small" id="saved"></span></div>
-      </form>
-      ${isNew ? '' : `<div class="card"><h2>Tournament scores</h2>
-        ${data.results.length ? `<div class="table-wrap"><table><thead><tr><th>Year</th><th class="num">Event 1</th><th class="num">Event 2</th><th class="num">Event 3</th><th class="num">Total</th><th>Placing</th><th>Award</th></tr></thead><tbody>
-          ${data.results.map((r) => `<tr><td><a href="#/tournament/${r.year}">${r.year}</a></td><td class="num">${r.event1 ?? ''}</td><td class="num">${r.event2 ?? ''}</td><td class="num">${r.event3 ?? ''}</td><td class="num"><b>${r.total ?? ''}</b></td><td>${esc(r.placing)}</td><td>${esc(r.award)}</td></tr>`).join('')}
-          </tbody></table></div>` : '<p class="muted">No scores on record yet. Scores are added from a tournament year’s standings.</p>'}
+        <div class="row"><span class="dirty" id="dirty" hidden>Unsaved changes</span>
+          <button form="bf" id="savebtn">${isNew ? 'Add bowler' : inQueue ? 'Save, mark checked &amp; next →' : 'Save'}</button></div>
       </div>
-      <div class="card"><h2>Same person as another record?</h2>
-        <p class="muted small">Find the other record and merge it into this one. Years bowled and scores are combined, blank fields here are filled from the other record, and the other record is removed.</p>
-        <div class="row"><input id="mergefind" placeholder="Search name or GG#" style="max-width:320px"></div>
-        <div id="mergefound" style="margin-top:10px"></div>
-      </div>`}`;
+      ${data.same_gg.length ? `<div class="note red">GG# ${esc(b.gg_number)} is also on ${data.same_gg.map((o) => `<a href="#/bowler/${o.id}">${esc(fullName(o))}</a> (${esc(o.club || 'no club')})`).join(', ')}. One of them needs a different number.</div>` : ''}
+      ${b.review_note ? `<div class="note"><b>To check:</b> ${esc(b.review_note)}${inQueue ? '' : '<button type="button" class="small ghost" id="clear-review">Mark as checked</button>'}</div>` : ''}
+      ${isNew ? '' : `<div class="facts">
+        <div class="big"><span>Average</span><b>${avg && avg.value != null ? avg.value : '—'}</b> ${avg ? `<span class="tag ${avg.method === '27-game' ? 'green' : avg.value == null ? 'red' : 'gold'}">${avg.value == null ? 'USBC needed' : esc(avg.method)}</span>` : ''}</div>
+        <div><span>Years bowled</span><b>${yearsBowled || '—'}</b></div>
+        <div><span>Last bowled</span><b>${lastYear || '—'}</b></div>
+        <div><span>Club</span><b>${esc(b.club || '—')}</b></div>
+        <div class="hide-sm"><span>Qualified</span><b>${esc(b.qualified_date || '—')}</b></div>
+        <div class="hide-sm"><span>200 games</span><b>${b.games_200 || 0}</b></div>
+      </div>`}
+      ${tabsHtml('bowler', tabs, 'profile')}
+      <form id="bf" autocomplete="off">
+        ${panel('bowler', 'profile', `<div class="card">
+          <div class="sub">Name &amp; numbers</div>
+          <div class="grid">
+            ${f('first_name', 'First name')}${f('last_name', 'Last name')}
+            ${f('previous_names', 'Previous names', { ph: 'Maiden or earlier names', cls: 'span2' })}
+            ${f('gg_number', 'Gutter Gussie #', { type: 'number' })}${f('usbc_number', 'USBC #', { ph: '1234-56789' })}
+            <div class="field"><label for="f-club_id">Club</label><select id="f-club_id" name="club_id">${clubOptions(b.club_id)}</select></div>
+            <div class="field"><label for="f-status">Status</label><select id="f-status" name="status">
+              ${['', 'active', 'inactive', 'moved', 'deceased'].map((st) => `<option value="${st}"${st === (b.status || '') ? ' selected' : ''}>${STATUS_LABEL[st]}</option>`).join('')}
+            </select></div>
+            ${f('qualified_date', 'Qualified', { ph: 'YYYY-MM-DD or YYYY' })}${f('qualifying_score', 'Qualifying game / series', { type: 'number' })}
+            ${f('status_note', 'Status note', { ph: 'e.g. deceased March 2, 1997' })}
+            <label class="check"><input type="checkbox" name="original_member"${b.original_member ? ' checked' : ''}> Original Member (OM)</label>
+          </div>
+          <div class="sub">Contact</div>
+          <div class="grid">
+            ${f('address', 'Street address', { cls: 'span2' })}${f('city', 'City')}
+            <div class="grid two-col" style="gap:8px">${f('state', 'State', { ph: 'ID' })}${f('zip', 'ZIP')}</div>
+            ${f('phone', 'Phone', { type: 'tel' })}${f('email', 'Email', { type: 'email', cls: 'span2' })}
+          </div>
+          <div class="sub">Notes</div>
+          <textarea id="f-notes" name="notes" aria-label="Notes" rows="2">${esc(b.notes || '')}</textarea>
+        </div>`)}
+        ${panel('bowler', 'bowling', `<div class="split">
+          <div class="card">
+            <h3>Average</h3>
+            ${avg ? `<p class="small muted" style="margin-top:4px">${avg.value == null ? '' : `<b style="color:var(--ink)">${avg.value}</b> from ${esc(avg.method)}. `}${esc(avg.note || '')}</p>` : ''}
+            <div class="grid two-col">
+              ${f('usbc_average', 'USBC average', { type: 'number' })}${f('usbc_average_season', 'Season', { ph: '2025-26' })}
+              ${f('games_200', '# of 200 games', { type: 'number' })}${f('legacy_years_bowled', 'Years count from old sheet', { type: 'number' })}
+            </div>
+            <p class="small muted" style="margin:8px 0 0">3+ years bowled with scores: last three years’ totals ÷ 27. Fewer: her USBC average.</p>
+          </div>
+          <div class="card">
+            <h3>Years bowled <span class="muted" id="ycount"></span></h3>
+            <div class="years" id="years" style="margin-top:8px"></div>
+            <div class="row"><input id="newyear" type="number" placeholder="Add a year" style="max-width:130px" aria-label="Add a year"><button type="button" class="ghost small" id="addyear">Add</button></div>
+            <p class="small muted" style="margin:8px 0 0">Years bowled = the longer of this list or the old sheet’s count. Gold years had a “?” in the old sheet.</p>
+          </div>
+        </div>`)}
+      </form>
+      ${isNew ? '' : panel('bowler', 'scores', data.results.length ? `<div class="table-wrap"><table>
+          <thead><tr><th>Year</th><th class="num">Event 1</th><th class="num">Event 2</th><th class="num">Event 3</th><th class="num">Total</th><th>Placing</th><th>Award</th></tr></thead><tbody>
+          ${data.results.map((r) => `<tr><td><a href="#/tournament/${r.year}">${r.year}</a></td><td class="num">${r.event1 ?? ''}</td><td class="num">${r.event2 ?? ''}</td><td class="num">${r.event3 ?? ''}</td><td class="num"><b>${r.total ?? ''}</b></td><td>${esc(r.placing)}</td><td>${esc(r.award)}</td></tr>`).join('')}
+          </tbody></table></div>` : '<div class="card muted">No scores on record yet. Scores come in from a tournament year’s standings.</div>')}
+      ${isNew ? '' : panel('bowler', 'merge', `<div class="card">
+          <h3>Same person as another record?</h3>
+          <p class="muted small" style="margin-top:4px">Find the other record and merge it into this one. Years and scores are combined, blank fields here are filled from the other record, and the other record is removed.</p>
+          <input id="mergefind" placeholder="Search name or GG#" style="max-width:320px">
+          <div id="mergefound" style="margin-top:10px"></div>
+        </div>`)}`;
+
+    wireTabs('bowler');
 
     const drawYears = () => {
       years.sort((x, y) => x.year - y.year);
       $('#years').innerHTML = years.map((y, i) => `<span class="chip ${y.uncertain ? 'unsure' : ''}" title="${y.uncertain ? 'Marked with ? in the old sheet' : ''}">${y.year}${y.uncertain ? '?' : ''}<button type="button" data-i="${i}" aria-label="Remove ${y.year}">×</button></span>`).join('') || '<span class="muted small">None listed</span>';
       $('#ycount').textContent = years.length ? `(${years.length})` : '';
-      $$('#years button').forEach((btn) => btn.addEventListener('click', () => { years.splice(Number(btn.dataset.i), 1); drawYears(); }));
+      $$('#years button').forEach((btn) => btn.addEventListener('click', () => { years.splice(Number(btn.dataset.i), 1); markDirty(); drawYears(); }));
     };
     drawYears();
     const addYear = () => {
       const v = Number($('#newyear').value);
       if (!Number.isInteger(v) || v < 1950 || v > 2100) return toast('Enter a 4-digit year', true);
-      if (!years.some((y) => y.year === v)) years.push({ year: v, uncertain: 0 });
+      if (!years.some((y) => y.year === v)) { years.push({ year: v, uncertain: 0 }); markDirty(); }
       $('#newyear').value = '';
       drawYears();
     };
@@ -350,24 +422,31 @@
     $('#newyear').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addYear(); } });
 
     const form = $('#bf');
+    function markDirty() { $('#dirty').hidden = false; }
+    form.addEventListener('input', (e) => { if (e.target.id !== 'newyear') markDirty(); });
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       const payload = {};
       for (const el of form.elements) {
-        if (!el.name || el.id === 'newyear') continue;
+        if (!el.name) continue;
         payload[el.name] = el.type === 'checkbox' ? el.checked : el.value;
       }
       payload.years = years;
       if (inQueue) payload.review_note = '';
+      $('#savebtn').disabled = true;
       try {
         const saved = await api(isNew ? 'bowlers' : `bowlers/${id}`, { method: isNew ? 'POST' : 'PUT', body: payload });
         toast(inQueue ? 'Saved and marked as checked' : 'Saved');
         if (isNew) location.hash = `#/bowler/${saved.bowler.id}`;
         else if (inQueue) await nextReview(id);
         else render();
-      } catch (err) { toast(err.message, true); }
+      } catch (err) { toast(err.message, true); $('#savebtn').disabled = false; }
     });
     if (inQueue) $('#q-skip').addEventListener('click', () => nextReview(id));
+    const clear = $('#clear-review');
+    if (clear) clear.addEventListener('click', async () => {
+      try { await api(`bowlers/${id}`, { method: 'PUT', body: { review_note: '' } }); toast('Marked as checked'); render(); } catch (err) { toast(err.message, true); }
+    });
 
     const mf = $('#mergefind');
     if (mf) {
@@ -391,10 +470,6 @@
         }, 300);
       });
     }
-    const clear = $('#clear-review');
-    if (clear) clear.addEventListener('click', async () => {
-      try { await api(`bowlers/${id}`, { method: 'PUT', body: { review_note: '' } }); toast('Marked as checked'); render(); } catch (err) { toast(err.message, true); }
-    });
   }
 
   // ---------- cleanup queues ----------
@@ -409,11 +484,10 @@
     setNav('cleanup');
     const c = await api('cleanup/summary');
     app.innerHTML = `
-      <h1>Cleanup</h1>
-      <p class="muted">Work through one problem at a time. Each fix saves right away; <b>Skip</b> leaves it for later.</p>
+      <div class="pagehead"><div class="title"><h1>Cleanup</h1><span class="muted small">One problem at a time. Each fix saves right away; Skip leaves it for later.</span></div></div>
       <div class="queues">${Object.entries(QUEUES).map(([k, q]) => `
         <div class="card queue">
-          <div class="spread" style="margin-bottom:6px"><h2 style="margin:0">${q.title}</h2><b class="qcount ${c[k] ? 'warn' : 'ok'}">${fmtNum(c[k])}</b></div>
+          <div class="spread" style="margin-bottom:4px"><h2>${q.title}</h2><b class="qcount ${c[k] ? 'warn' : 'ok'}">${fmtNum(c[k])}</b></div>
           <p class="muted small">${q.blurb}</p>
           ${c[k] ? `<a class="btn" href="#/cleanup/${k}">Start</a>` : '<span class="tag green">All done</span>'}
         </div>`).join('')}</div>`;
@@ -544,30 +618,35 @@
     const u = d.item;
     const words = u.name.split(/\s+/);
     app.innerHTML = `${queueBar('unmatched', d.left, d.cursor)}
-      <h1>Who is “${esc(u.name)}”?</h1>
-      <p><a href="#/tournament/${u.year}">${u.year}</a> tournament · Event 1 <b>${u.event1 ?? '—'}</b> · Event 2 <b>${u.event2 ?? '—'}</b> · Event 3 <b>${u.event3 ?? '—'}</b> · Total <b>${u.total ?? '—'}</b></p>
-      <h2>Possible bowlers</h2>
-      <div class="people">${d.people.map((p) => personCard(p, `
-        ${p.years.includes(u.year) ? `<span class="tag green">Listed as bowling in ${u.year}</span>` : ''}
-        <div class="row" style="margin-top:12px"><button type="button" class="small pickher">This is her</button></div>`)).join('') || '<p class="muted">No one with a similar name. Search below or add her as a new bowler.</p>'}</div>
+      <div class="spread" style="margin-bottom:8px"><h1>Who is “${esc(u.name)}”?</h1>
+        <span class="small"><a href="#/tournament/${u.year}">${u.year}</a> · Event 1 <b>${u.event1 ?? '—'}</b> · Event 2 <b>${u.event2 ?? '—'}</b> · Event 3 <b>${u.event3 ?? '—'}</b> · Total <b>${u.total ?? '—'}</b></span></div>
+      <div class="table-wrap scroll"><table>
+        <thead><tr><th></th><th>Possible bowler</th><th class="num">GG#</th><th class="hide-sm">Club</th><th class="hide-sm">Qualified</th><th>Bowled</th></tr></thead><tbody>
+        ${d.people.map((p) => `<tr data-p="${p.id}">
+          <td><button type="button" class="small pickher">This is her</button></td>
+          <td><a href="#/bowler/${p.id}" target="_blank" rel="noopener">${esc(fullName(p))}</a>${p.previous_names ? ` <span class="muted small">(${esc(p.previous_names)})</span>` : ''}${p.status === 'deceased' ? ' <span class="tag">Deceased</span>' : ''}</td>
+          <td class="num">${esc(p.gg_number ?? '—')}</td><td class="hide-sm">${esc(p.club || '—')}</td><td class="hide-sm">${esc(p.qualified_date || '—')}</td>
+          <td>${p.years.includes(u.year) ? `<span class="tag green">Bowled ${u.year}</span> ` : ''}<span class="small muted">${esc(yearsSummary(p))}</span></td></tr>`).join('')
+          || '<tr><td colspan="6" class="muted">No one with a similar name. Search below or add her as a new bowler.</td></tr>'}
+      </tbody></table></div>
       <div class="two">
         <div class="card"><h3>Search for someone else</h3>
-          <input id="ufind" placeholder="Name, previous name or GG#"><div id="ufound" style="margin-top:10px"></div></div>
+          <input id="ufind" placeholder="Name, previous name or GG#" style="margin-top:8px" aria-label="Search for someone else"><div id="ufound" style="margin-top:8px"></div></div>
         <div class="card"><h3>Not in the records? Add her</h3>
-          <div class="grid" style="grid-template-columns:1fr 1fr">
+          <div class="grid" style="margin-top:8px">
             <div class="field"><label>First name</label><input id="nf" value="${esc(words[0] || '')}"></div>
             <div class="field"><label>Last name</label><input id="nl" value="${esc(words.slice(1).join(' '))}"></div>
             <div class="field"><label>GG#</label><input id="ng" type="number"></div>
             <div class="field"><label>Club</label><select id="nc">${clubOptions('')}</select></div>
           </div>
-          <div class="row"><button type="button" id="addnew">Add bowler with this score</button>
+          <div class="row" style="margin-top:10px"><button type="button" id="addnew">Add bowler with this score</button>
             <button type="button" class="danger small" id="drop">Remove this score</button></div></div>
       </div>`;
     const assign = async (bid) => {
       try { await api(`unmatched/${u.id}/resolve`, { method: 'POST', body: { bowler_id: Number(bid) } }); toast('Score added'); goQueue('unmatched', d.cursor); } catch (err) { toast(err.message, true); }
     };
     $('#q-skip').addEventListener('click', () => goQueue('unmatched', d.cursor));
-    $$('.person').forEach((card) => card.querySelector('.pickher').addEventListener('click', () => assign(card.dataset.p)));
+    $$('tr[data-p] .pickher').forEach((btn) => btn.addEventListener('click', () => assign(btn.closest('tr').dataset.p)));
     let timer;
     $('#ufind').addEventListener('input', (e) => {
       clearTimeout(timer);
@@ -596,14 +675,16 @@
     setNav('tournaments');
     const list = await api('tournaments');
     app.innerHTML = `
-      <div class="spread"><h1>Tournament years</h1>
-        <form id="newyear" class="row"><input name="year" type="number" placeholder="Year" style="max-width:120px" required><button>Open year</button></form></div>
-      <div class="table-wrap"><table>
-        <thead><tr><th>Year</th><th>Location</th><th>Dates</th><th class="num">Bowled</th><th class="num">With scores</th><th></th></tr></thead>
+      <div class="pagehead">
+        <div class="title"><h1>Tournament years</h1><span class="muted small">${list.length} years on record</span></div>
+        <form id="newyear" class="row"><input name="year" type="number" placeholder="Year" style="width:100px" required aria-label="Year"><button>Open year</button></form>
+      </div>
+      <div class="table-wrap scroll"><table>
+        <thead><tr><th>Year</th><th>Location</th><th class="hide-sm">Dates</th><th class="num">Bowled</th><th class="num">With scores</th><th></th></tr></thead>
         <tbody>${list.map((t) => `<tr class="click" data-year="${t.year}">
-          <td><a href="#/tournament/${t.year}"><b>${t.year}</b></a></td><td>${esc(t.location || '')}</td><td>${esc(t.dates || '')}</td>
+          <td><a href="#/tournament/${t.year}"><b>${t.year}</b></a></td><td>${esc(t.location || '')}</td><td class="hide-sm">${esc(t.dates || '')}</td>
           <td class="num">${fmtNum(t.bowlers)}</td><td class="num">${t.with_scores ? fmtNum(t.with_scores) : ''}</td>
-          <td>${t.unmatched ? `<span class="tag red">${t.unmatched} unmatched</span>` : ''}</td></tr>`).join('')}
+          <td>${t.unmatched ? `<span class="tag red">${t.unmatched} without a bowler</span>` : ''}</td></tr>`).join('')}
         </tbody></table></div>`;
     $('#newyear').addEventListener('submit', (e) => { e.preventDefault(); location.hash = `#/tournament/${e.target.year.value}`; });
     $$('tr.click').forEach((tr) => tr.addEventListener('click', () => { location.hash = `#/tournament/${tr.dataset.year}`; }));
@@ -613,51 +694,82 @@
     setNav('tournaments');
     const t = await api(`tournaments/${year}`);
     const info = t.info;
-    const inp = (name, label, wide) => `<div class="field ${wide ? 'wide' : ''}"><label for="t-${name}">${label}</label><input id="t-${name}" name="${name}" value="${esc(info[name] || '')}"></div>`;
+    const inp = (name, label, cls = '') => `<div class="field ${cls}"><label for="t-${name}">${label}</label><input id="t-${name}" name="${name}" value="${esc(info[name] || '')}"></div>`;
+    const high = t.results.reduce((m, r) => (r.total != null && (!m || r.total > m.total) ? r : m), null);
+    const bowledCount = t.results.length + t.bowled_without_scores.length;
+    const tabs = [
+      { key: 'scores', label: 'Scores', n: t.results.length },
+      { key: 'unmatched', label: 'Without a bowler', n: t.unmatched.length || '', warn: t.unmatched.length > 0 },
+      { key: 'noscores', label: 'Bowled, no scores', n: t.bowled_without_scores.length || '' },
+      { key: 'upload', label: 'Upload standings' },
+      { key: 'details', label: 'Year details' },
+    ];
     app.innerHTML = `
-      <p><a href="#/tournaments">← All years</a></p>
-      <h1>${year} Tournament</h1>
-      <form id="tf" class="card"><div class="grid">
-        ${inp('location', 'Location')}${inp('dates', 'Dates')}${inp('events', 'Events')}${inp('divisions', 'Divisions')}
-        <div class="field wide"><label for="t-notes">Notes</label><textarea id="t-notes" name="notes">${esc(info.notes || '')}</textarea></div>
-      </div><button>Save year details</button></form>
-
-      <div class="card">
-        <h2>Upload standings</h2>
-        <p class="muted small">An Excel or CSV file with a <b>Name</b> column (or First / Last), and <b>Event 1</b>, <b>Event 2</b>, <b>Event 3</b> and <b>Total</b> columns. A <b>GG#</b> column is used for matching if there is one. You’ll check every match before anything is saved.</p>
-        <div class="drop"><input type="file" id="standings" accept=".xlsx,.xls,.csv"></div>
-        <div id="preview"></div>
+      <div class="pagehead">
+        <div class="title"><a class="crumb" href="#/tournaments">← All years</a><h1>${year} Tournament</h1>
+          <span class="muted small">${esc([info.location, info.dates].filter(Boolean).join(' · '))}</span></div>
+        ${t.results.length ? '<button type="button" class="ghost small" id="csv">Download scores (CSV)</button>' : ''}
       </div>
+      <div class="facts">
+        <div><span>Bowled</span><b>${fmtNum(bowledCount)}</b></div>
+        <div><span>With scores</span><b>${fmtNum(t.results.length)}</b></div>
+        <div><span>Without a bowler</span><b style="${t.unmatched.length ? 'color:var(--red)' : ''}">${fmtNum(t.unmatched.length)}</b></div>
+        ${high ? `<div class="hide-sm"><span>High total</span><b>${fmtNum(high.total)}</b> <span class="small muted">${esc(high.first_name)} ${esc(high.last_name)}</span></div>` : ''}
+      </div>
+      ${tabsHtml('year', tabs, t.results.length ? 'scores' : 'upload')}
 
-      ${t.unmatched.length ? `<div class="card"><h2>Scores without a bowler (${t.unmatched.length})</h2>
-        <p class="muted small">These names from the standings didn’t match exactly one bowler. Pick the right one, or search by name or GG#.</p>
-        <div class="table-wrap"><table><thead><tr><th>Name in standings</th><th class="num">Total</th><th>Pick the bowler</th><th></th></tr></thead><tbody>
-        ${t.unmatched.map((u) => `<tr data-u="${u.id}"><td><b>${esc(u.name)}</b></td><td class="num">${u.total ?? ''}</td>
-          <td>${u.candidates.map((c) => `<button type="button" class="ghost small pick" data-b="${c.id}">${esc(fullName(c))} #${esc(c.gg_number ?? '?')} · ${esc(c.club || '')}</button>`).join(' ')}
-            <div class="row" style="margin-top:6px"><input class="find" placeholder="Search name or GG#" style="max-width:220px"><span class="found"></span></div></td>
-          <td><button type="button" class="danger small dismiss">Remove</button></td></tr>`).join('')}
-        </tbody></table></div></div>` : ''}
-
-      <div class="card">
-        <div class="spread"><h2 style="margin:0">Scores (${t.results.length})</h2>${t.results.length ? '<button type="button" class="ghost small" id="csv">Download CSV</button>' : ''}</div>
-        ${t.results.length ? `<div class="table-wrap"><table><thead><tr><th class="num">#</th><th>Bowler</th><th>Club</th><th class="num">Event 1</th><th class="num">Event 2</th><th class="num">Event 3</th><th class="num">Total</th><th>Placing</th><th>Award</th><th></th></tr></thead><tbody>
-          ${t.results.map((r, i) => `<tr data-r="${r.id}"><td class="num muted">${i + 1}</td><td><a href="#/bowler/${r.bowler_id}">${esc(r.last_name)}, ${esc(r.first_name)}</a> <span class="muted small">#${esc(r.gg_number ?? '')}</span></td><td>${esc(r.club || '')}</td>
+      ${panel('year', 'scores', t.results.length ? `
+        <div class="toolbar"><input id="sfilter" type="search" placeholder="Filter by name, GG# or club" aria-label="Filter scores"><span class="count" id="scount">${t.results.length} bowlers</span></div>
+        <div class="table-wrap scroll"><table><thead><tr><th class="num">#</th><th>Bowler</th><th class="hide-sm">Club</th><th class="num">Event 1</th><th class="num">Event 2</th><th class="num">Event 3</th><th class="num">Total</th><th>Placing</th><th>Award</th><th></th></tr></thead><tbody>
+          ${t.results.map((r, i) => `<tr data-r="${r.id}" data-s="${esc(`${r.first_name} ${r.last_name} ${r.gg_number ?? ''} ${r.club || ''}`.toLowerCase())}"><td class="num muted">${i + 1}</td>
+            <td><a href="#/bowler/${r.bowler_id}">${esc(r.last_name)}, ${esc(r.first_name)}</a> <span class="muted small">#${esc(r.gg_number ?? '')}</span></td><td class="hide-sm">${esc(r.club || '')}</td>
             <td class="num">${r.event1 ?? ''}</td><td class="num">${r.event2 ?? ''}</td><td class="num">${r.event3 ?? ''}</td><td class="num"><b>${r.total ?? ''}</b></td>
-            <td><input name="placing" value="${esc(r.placing)}" placeholder="—"></td><td><input name="award" value="${esc(r.award)}" placeholder="—"></td>
-            <td><button type="button" class="danger small del" title="Delete this score">×</button></td></tr>`).join('')}
-          </tbody></table></div>` : '<p class="muted">No scores yet for this year.</p>'}
-      </div>
-      ${t.bowled_without_scores.length ? `<div class="card"><h2>Bowled, no scores on record (${t.bowled_without_scores.length})</h2>
-        <p class="muted small">From the old membership sheet’s list of years.</p>
-        <p>${t.bowled_without_scores.map((b) => `<a href="#/bowler/${b.id}">${esc(fullName(b))}</a>`).join(' · ')}</p></div>` : ''}`;
+            <td><input name="placing" value="${esc(r.placing)}" placeholder="—" aria-label="Placing"></td><td><input name="award" value="${esc(r.award)}" placeholder="—" aria-label="Award"></td>
+            <td><button type="button" class="danger small del" title="Delete this score" aria-label="Delete this score">×</button></td></tr>`).join('')}
+        </tbody></table></div>` : '<div class="card muted">No scores yet for this year. Use <b>Upload standings</b>.</div>')}
+
+      ${panel('year', 'unmatched', t.unmatched.length ? `
+        <p class="muted small">Names from the standings that didn’t match exactly one bowler. Pick one here, or go through them one at a time in <a href="#/cleanup/unmatched">Cleanup</a>.</p>
+        <div class="table-wrap scroll"><table><thead><tr><th>Name in standings</th><th class="num">Total</th><th>Pick the bowler</th><th></th></tr></thead><tbody>
+        ${t.unmatched.map((u) => `<tr data-u="${u.id}"><td><b>${esc(u.name)}</b></td><td class="num">${u.total ?? ''}</td>
+          <td><div class="row">${u.candidates.map((c) => `<button type="button" class="ghost small pick" data-b="${c.id}">${esc(fullName(c))} #${esc(c.gg_number ?? '?')} · ${esc(c.club || '')}</button>`).join('')}
+            <input class="find" placeholder="Search name or GG#" style="width:190px" aria-label="Search for the bowler"></div><div class="found row" style="margin-top:4px"></div></td>
+          <td><button type="button" class="danger small dismiss">Remove</button></td></tr>`).join('')}
+        </tbody></table></div>` : '<div class="card muted">Every score this year is matched to a bowler.</div>')}
+
+      ${panel('year', 'noscores', t.bowled_without_scores.length ? `
+        <p class="muted small">Listed as bowling in ${year} on the old membership sheet, but no scores are on record.</p>
+        <div class="table-wrap scroll" style="padding:10px 14px"><div style="columns:220px;column-gap:20px;font-size:14px">
+          ${t.bowled_without_scores.map((b) => `<div style="break-inside:avoid;padding:2px 0"><a href="#/bowler/${b.id}">${esc(b.last_name)}, ${esc(b.first_name)}</a> <span class="muted small">#${esc(b.gg_number ?? '')}</span></div>`).join('')}
+        </div></div>` : '<div class="card muted">No one is listed as bowling without scores.</div>')}
+
+      ${panel('year', 'upload', `<div class="card">
+        <p class="small" style="margin-bottom:8px">Excel or CSV with a <b>Name</b> column (or First / Last), plus <b>Event 1</b>, <b>Event 2</b>, <b>Event 3</b> and <b>Total</b>. A <b>GG#</b> column is used for matching if there is one. You check every match before anything saves.</p>
+        <div class="drop"><input type="file" id="standings" accept=".xlsx,.xls,.csv" aria-label="Standings file"></div>
+        <div id="preview"></div></div>`)}
+
+      ${panel('year', 'details', `<form id="tf" class="card"><div class="grid">
+        ${inp('location', 'Location')}${inp('dates', 'Dates')}${inp('events', 'Events')}${inp('divisions', 'Divisions')}
+        <div class="field wide"><label for="t-notes">Notes</label><textarea id="t-notes" name="notes" rows="2">${esc(info.notes || '')}</textarea></div>
+      </div><div class="row" style="margin-top:10px"><button>Save year details</button></div></form>`)}`;
+
+    wireTabs('year');
 
     $('#tf').addEventListener('submit', async (e) => {
       e.preventDefault();
       const body = Object.fromEntries(new FormData(e.target));
-      try { await api(`tournaments/${year}`, { method: 'PUT', body }); toast('Year saved'); } catch (err) { toast(err.message, true); }
+      try { await api(`tournaments/${year}`, { method: 'PUT', body }); toast('Year saved'); render(); } catch (err) { toast(err.message, true); }
     });
 
-    // placing / award edit on blur
+    const sf = $('#sfilter');
+    if (sf) sf.addEventListener('input', () => {
+      const q = sf.value.trim().toLowerCase();
+      let n = 0;
+      $$('tr[data-r]').forEach((tr) => { const show = !q || tr.dataset.s.includes(q); tr.hidden = !show; if (show) n++; });
+      $('#scount').textContent = `${n} of ${t.results.length} bowlers`;
+    });
+
+    // placing / award save when you leave the box
     $$('tr[data-r]').forEach((tr) => {
       const id = tr.dataset.r;
       const r = t.results.find((x) => String(x.id) === id);
@@ -671,7 +783,6 @@
       });
     });
 
-    // unmatched
     $$('tr[data-u]').forEach((tr) => {
       const uid = tr.dataset.u;
       const resolve = async (bid) => {
@@ -690,7 +801,7 @@
         if (q.length < 2) { out.innerHTML = ''; return; }
         timer = setTimeout(async () => {
           const res = await api(`bowlers?q=${encodeURIComponent(q)}`);
-          out.innerHTML = res.bowlers.slice(0, 6).map((b) => `<button type="button" class="ghost small" data-b="${b.id}">${esc(fullName(b))} #${esc(b.gg_number ?? '?')}</button>`).join(' ') || '<span class="muted small">No match</span>';
+          out.innerHTML = res.bowlers.slice(0, 6).map((b) => `<button type="button" class="ghost small" data-b="${b.id}">${esc(fullName(b))} #${esc(b.gg_number ?? '?')}</button>`).join('') || '<span class="muted small">No match</span>';
           out.querySelectorAll('button').forEach((btn) => btn.addEventListener('click', () => resolve(btn.dataset.b)));
         }, 300);
       });
@@ -765,10 +876,10 @@
     const box = $('#preview');
     const matched = items.filter((x) => x.match).length;
     box.innerHTML = `
-      <h3 style="margin-top:16px">Check the matches · sheet “${esc(sheetName)}”</h3>
-      <p><span class="tag green">${matched} matched</span><span class="tag red">${items.length - matched} need a pick</span>
-        <span class="muted small">Rows left without a bowler are kept in “Scores without a bowler” so they aren’t lost.</span></p>
-      <div class="table-wrap"><table><thead><tr><th>Name in file</th><th class="num">E1</th><th class="num">E2</th><th class="num">E3</th><th class="num">Total</th><th>Bowler</th></tr></thead><tbody>
+      <div class="spread" style="margin:12px 0 8px"><h3>Check the matches · sheet “${esc(sheetName)}”</h3>
+        <span><span class="tag green">${matched} matched</span><span class="tag red">${items.length - matched} need a pick</span></span></div>
+      <p class="muted small">Rows left without a bowler are kept under “Without a bowler” so they aren’t lost.</p>
+      <div class="table-wrap scroll"><table><thead><tr><th>Name in file</th><th class="num">E1</th><th class="num">E2</th><th class="num">E3</th><th class="num">Total</th><th>Bowler</th></tr></thead><tbody>
       ${items.map((x, i) => `<tr><td>${esc(x.name)}${x.gg ? ` <span class="muted small">#${x.gg}</span>` : ''}</td>
         <td class="num">${x.event1 ?? ''}</td><td class="num">${x.event2 ?? ''}</td><td class="num">${x.event3 ?? ''}</td><td class="num"><b>${x.total ?? ''}</b></td>
         <td><select data-i="${i}">
@@ -777,6 +888,7 @@
         </select></td></tr>`).join('')}
       </tbody></table></div>
       <div class="row"><button type="button" id="savestandings">Save ${items.length} rows to ${year}</button><button type="button" class="ghost" id="cancelstandings">Cancel</button></div>`;
+    fitBoxes();
     $$('select[data-i]', box).forEach((sel) => sel.addEventListener('change', () => {
       const x = items[Number(sel.dataset.i)];
       x.chosen = sel.value ? Number(sel.value) : null;
@@ -802,15 +914,18 @@
     setNav('averages');
     const list = await api('averages');
     app.innerHTML = `
-      <div class="spread"><h1>27-Game Average List</h1><button type="button" class="ghost" id="csv">Download CSV</button></div>
-      <p class="muted small">Bowlers who bowled in the last six years. 3+ years bowled with scores: last three years’ scratch totals ÷ 27. Otherwise their USBC average.</p>
-      <div class="search" style="grid-template-columns:2fr 1fr 1fr">
-        <input id="aq" placeholder="Filter by name or GG#">
-        <select id="aclub">${clubOptions('', 'All clubs')}</select>
-        <select id="amethod"><option value="">All</option><option value="27-game">27-game</option><option value="USBC">USBC</option><option value="missing">USBC average needed</option></select>
+      <div class="pagehead">
+        <div class="title"><h1>27-Game Averages</h1><span class="muted small">Bowled in the last six years</span></div>
+        <button type="button" class="ghost small" id="csv">Download CSV</button>
       </div>
-      <p class="muted small" id="acount"></p>
-      <div class="table-wrap"><table><thead><tr><th class="num">GG#</th><th>Name</th><th>Club</th><th class="num">Years bowled</th><th class="num">Last bowled</th><th class="num">Average</th><th>From</th></tr></thead><tbody id="abody"></tbody></table></div>`;
+      <div class="toolbar">
+        <input id="aq" type="search" placeholder="Filter by name or GG#" aria-label="Filter by name or GG#" style="flex:2 1 220px">
+        <select id="aclub" aria-label="Club">${clubOptions('', 'All clubs')}</select>
+        <select id="amethod" aria-label="Average type"><option value="">All averages</option><option value="27-game">27-game</option><option value="USBC">USBC</option><option value="missing">USBC average needed</option></select>
+        <span class="count" id="acount"></span>
+      </div>
+      <div class="table-wrap scroll"><table><thead><tr><th class="num">GG#</th><th>Name</th><th class="hide-sm">Club</th><th class="num">Years</th><th class="num">Last</th><th class="num">Average</th><th>From</th></tr></thead><tbody id="abody"></tbody></table></div>
+      <p class="muted small">3+ years bowled with scores: last three years’ scratch totals ÷ 27, dropping the decimal. Otherwise the USBC average.</p>`;
     const clubName = (id) => (clubsCache.find((c) => String(c.id) === String(id)) || {}).name;
     const filtered = () => {
       const q = $('#aq').value.trim().toLowerCase();
@@ -822,12 +937,13 @@
     };
     const draw = () => {
       const rows = filtered();
-      $('#acount').textContent = `${rows.length} bowlers`;
-      $('#abody').innerHTML = rows.map((r) => `<tr><td class="num">${esc(r.gg_number ?? '')}</td><td><a href="#/bowler/${r.id}">${esc(r.name)}</a></td><td>${esc(r.club || '')}</td>
+      $('#acount').textContent = `${fmtNum(rows.length)} bowlers`;
+      $('#abody').innerHTML = rows.map((r) => `<tr><td class="num">${esc(r.gg_number ?? '')}</td><td><a href="#/bowler/${r.id}">${esc(r.name)}</a></td><td class="hide-sm">${esc(r.club || '')}</td>
         <td class="num">${r.years_bowled}</td><td class="num">${r.last_year ?? ''}</td><td class="num"><b>${r.value ?? '—'}</b></td>
-        <td><span class="tag ${r.method === '27-game' ? 'green' : r.value == null ? 'red' : 'gold'}">${r.value == null ? 'USBC needed' : esc(r.method)}</span> <span class="muted small">${esc(r.method === '27-game' ? r.note : '')}</span></td></tr>`).join('');
+        <td><span class="tag ${r.method === '27-game' ? 'green' : r.value == null ? 'red' : 'gold'}">${r.value == null ? 'USBC needed' : esc(r.method)}</span> <span class="muted small hide-sm">${esc(r.method === '27-game' ? r.note : '')}</span></td></tr>`).join('')
+        || '<tr><td colspan="7" class="muted">No bowlers match.</td></tr>';
     };
-    ['#aq', '#aclub', '#amethod'].forEach((s) => $(s).addEventListener('input', draw));
+    ['#aq', '#aclub', '#amethod'].forEach((sel) => $(sel).addEventListener('input', draw));
     draw();
     $('#csv').addEventListener('click', () => downloadCsv('gutter-gussie-27-game-averages.csv',
       [['GG#', 'Name', 'Club', 'Years bowled', 'Last bowled', 'Average', 'From', 'Years used / note'],
