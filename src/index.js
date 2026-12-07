@@ -13,7 +13,7 @@ const BOWLER_FIELDS = {
   address: 'text', city: 'text', state: 'text', zip: 'text', phone: 'text', email: 'text',
   usbc_number: 'text', qualified_date: 'text', original_member: 'bool', qualifying_score: 'int',
   status: 'text', status_note: 'text', legacy_years_bowled: 'int', usbc_average: 'int',
-  usbc_average_season: 'text', games_200: 'int', notes: 'text', review_note: 'text',
+  usbc_average_season: 'text', games_200: 'int', notes: 'text', review_note: 'text', deceased_date: 'text',
 };
 const FIELD_LABELS = {
   gg_number: 'GG#', first_name: 'first name', last_name: 'last name', previous_names: 'previous names', club_id: 'club',
@@ -21,6 +21,7 @@ const FIELD_LABELS = {
   qualified_date: 'qualified date', original_member: 'Original Member', qualifying_score: 'qualifying score',
   status: 'status', status_note: 'status note', legacy_years_bowled: 'old-sheet years count', usbc_average: 'USBC average',
   usbc_average_season: 'USBC average season', games_200: '200 games', notes: 'notes', review_note: 'to-check note',
+  deceased_date: 'date of passing',
 };
 const STATUSES = ['', 'active', 'inactive', 'moved', 'deceased'];
 
@@ -300,6 +301,25 @@ async function route(request, env, url) {
 
   if (a === 'summary' && method === 'GET') return json(await summary(db));
   if (a === 'clubs' && !b && method === 'GET') return json(await clubs(db));
+  if (a === 'clubs' && b && method === 'PUT') return json(await updateClub(db, ctx, toId(b), await body(request)));
+  if (a === 'settings' && method === 'GET') return json(barSettings((await db.prepare('SELECT key, value FROM settings').all()).results));
+  if (a === 'settings' && method === 'PUT') return json(await saveSettings(db, ctx, await body(request)));
+  if (a === 'bars' && !b && method === 'GET') return json(await barsOverview(db, url.searchParams));
+  if (a === 'bars' && b === 'give' && method === 'POST') return json(await giveBars(db, ctx, await body(request)));
+  if (a === 'bars' && b === 'owe' && method === 'POST') return json(await oweBar(db, ctx, await body(request)));
+  if (a === 'honors') {
+    if (b === 'import' && method === 'POST') {
+      if (!ctx.can('people')) throw new HttpError(403, 'Only a manager can import.');
+      return json(await importPublicHonors(env, ctx));
+    }
+    if (!b && method === 'GET') return json(await listHonors(db, url.searchParams));
+    if (!b && method === 'POST') return json(await saveHonor(db, ctx, null, await body(request)), 201);
+    if (b && method === 'PUT') return json(await saveHonor(db, ctx, toId(b), await body(request)));
+    if (b && method === 'DELETE') return json(await deleteHonor(db, ctx, toId(b)));
+  }
+  if (a === 'lists' && method === 'GET') return json(await mailingList(db, url.searchParams));
+  if (a === 'memoriam' && method === 'GET') return json(await memoriam(db));
+  if (a === 'report' && method === 'GET') return json(await annualReport(db, intOrNull(url.searchParams.get('year'))));
   if (a === 'clubs' && !b && method === 'POST') {
     const club = await addClub(db, await body(request));
     await log(db, ctx, 'club.add', 'club', club.id, `Added club ${club.name}`);
@@ -562,10 +582,26 @@ async function summary(db) {
 }
 
 async function clubs(db) {
+  const since = new Date().getFullYear() - 5;
   const { results } = await db.prepare(
-    'SELECT c.id, c.name, (SELECT count(*) FROM bowlers b WHERE b.club_id = c.id) AS bowlers FROM clubs c ORDER BY c.name COLLATE NOCASE'
-  ).all();
+    `SELECT c.id, c.name, c.region, (SELECT count(*) FROM bowlers b WHERE b.club_id = c.id) AS bowlers,
+            (SELECT count(DISTINCT y.bowler_id) FROM bowler_years y JOIN bowlers b ON b.id = y.bowler_id WHERE b.club_id = c.id AND y.year >= ?) AS recent
+     FROM clubs c ORDER BY c.name COLLATE NOCASE`
+  ).bind(since).all();
   return results;
+}
+
+const REGIONS = ['Eastern', 'Central', 'Western'];
+async function updateClub(db, ctx, id, data) {
+  const c = await db.prepare('SELECT * FROM clubs WHERE id = ?').bind(id).first();
+  if (!c) throw new HttpError(404, 'Club not found.');
+  const name = clip(data.name ?? c.name, 100) || c.name;
+  const region = data.region === undefined ? c.region : String(data.region);
+  if (region && !REGIONS.includes(region)) throw new HttpError(400, 'Pick Eastern, Central or Western.');
+  await db.prepare('UPDATE clubs SET name = ?, region = ? WHERE id = ?').bind(name, region, id).run();
+  const ch = [c.name !== name && `renamed to ${name}`, c.region !== region && `region ${c.region || '(none)'} → ${region || '(none)'}`].filter(Boolean);
+  if (ch.length) await log(db, ctx, 'club.update', 'club', id, `${c.name}: ${ch.join(', ')}`);
+  return { ok: true };
 }
 
 async function addClub(db, data) {
@@ -595,6 +631,8 @@ async function listBowlers(db, params) {
   }
   const club = intOrNull(params.get('club'));
   if (club) { where.push('b.club_id = ?'); binds.push(club); }
+  const region = params.get('region');
+  if (region) { where.push('b.club_id IN (SELECT id FROM clubs WHERE region = ?)'); binds.push(region); }
   const status = params.get('status');
   if (status === 'none') where.push("b.status = ''");
   else if (status && STATUSES.includes(status)) { where.push('b.status = ?'); binds.push(status); }
@@ -634,9 +672,17 @@ async function getBowler(db, id) {
   if (!bowler) throw new HttpError(404, 'Bowler not found.');
   const years = y.results.map((x) => x.year);
   const byYear = Object.fromEntries(r.results.map((x) => [x.year, x]));
+  const [hon, st] = await db.batch([
+    db.prepare('SELECT * FROM honors WHERE bowler_id = ? ORDER BY year IS NULL DESC, year DESC, id DESC').bind(id),
+    db.prepare("SELECT key, value FROM settings WHERE key IN ('bar_milestones', 'bars_tracked_from')"),
+  ]);
+  const cfg = barSettings(st.results);
   return {
     bowler, years: y.results, results: r.results, same_gg: same.results,
     average: computeAverage(bowler, years, byYear),
+    honors: hon.results,
+    bars: barStatus(years, bowler.legacy_years_bowled, cfg, hon.results.filter((h) => h.kind === 'bar')),
+    bar_settings: cfg,
   };
 }
 
@@ -881,7 +927,7 @@ const NICK_GROUPS = [
   'constance connie', 'beverly bev', 'caroline carol carolyn carrie', 'joanne jo joann joan', 'pamela pam', 'rebecca becky becca',
   'samantha sam', 'jacqueline jackie', 'kimberly kim', 'melissa missy', 'michelle shelly shelley', 'dorothy dot dottie',
   'abigail abbie abby', 'alexandra alex lexi', 'angela angie angel', 'amanda mandy', 'stephanie steph', 'rosemary rose rosie',
-  'virginia ginny ginger', 'geraldine gerri geri', 'frances fran', 'lorraine lori lorie', 'tamara tammy tami',
+  'virginia ginny ginger', 'geraldine gerri geri', 'frances fran', 'lorraine lori lorie', 'tamara tamera tammy tami',
   'annette ann anne annie anna', 'roberta bobbie bobbi', 'gwendolyn gwen', 'sharon shari sherry',
 ];
 const NICK = new Map();
@@ -1167,6 +1213,7 @@ async function mergeBowlers(db, data, ctx) {
       .bind(...keys.map((x) => set[x]), keep),
     db.prepare('INSERT OR IGNORE INTO bowler_years (bowler_id, year, uncertain) SELECT ?, year, uncertain FROM bowler_years WHERE bowler_id = ?').bind(keep, remove),
     db.prepare('UPDATE OR IGNORE results SET bowler_id = ? WHERE bowler_id = ?').bind(keep, remove),
+    db.prepare('UPDATE honors SET bowler_id = ? WHERE bowler_id = ?').bind(keep, remove),
     db.prepare('DELETE FROM results WHERE bowler_id = ?').bind(remove),
     db.prepare('DELETE FROM bowler_years WHERE bowler_id = ?').bind(remove),
     db.prepare('DELETE FROM not_duplicates WHERE bowler_a = ? OR bowler_b = ?').bind(remove, remove),
@@ -1504,4 +1551,396 @@ async function applicationFile(env, fileId, download) {
       ...(f.type === 'application/pdf' && disposition === 'inline' ? {} : { 'content-security-policy': "sandbox; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'" }),
     },
   });
+}
+
+// ---------- settings ----------
+
+function barSettings(rows) {
+  const m = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  const milestones = String(m.bar_milestones || '5,10,15,20,25,30,35,40,45,50').split(',').map((x) => Number(x.trim()))
+    .filter((n) => Number.isInteger(n) && n > 0).sort((a, b) => a - b);
+  return { milestones: [...new Set(milestones)], tracked_from: Number(m.bars_tracked_from) || 2027 };
+}
+
+async function saveSettings(db, ctx, data) {
+  const stmts = [];
+  const ch = [];
+  if ('milestones' in data) {
+    const list = String(data.milestones).split(/[\s,]+/).map(Number).filter((n) => Number.isInteger(n) && n > 0 && n < 100);
+    if (!list.length) throw new HttpError(400, 'Enter the years-bowled counts that earn a bar, like 5, 10, 15.');
+    const v = [...new Set(list)].sort((a, b) => a - b).join(',');
+    stmts.push(db.prepare("INSERT INTO settings (key, value) VALUES ('bar_milestones', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(v));
+    ch.push(`bar milestones ${v}`);
+  }
+  if ('tracked_from' in data) {
+    const y = intOrNull(data.tracked_from);
+    if (!y || y < 1957 || y > 2100) throw new HttpError(400, 'Enter a tournament year.');
+    stmts.push(db.prepare("INSERT INTO settings (key, value) VALUES ('bars_tracked_from', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(String(y)));
+    ch.push(`bars tracked from ${y}`);
+  }
+  if (stmts.length) { await db.batch(stmts); await log(db, ctx, 'settings.update', 'settings', null, `Year bar settings: ${ch.join(', ')}`); }
+  return barSettings((await db.prepare('SELECT key, value FROM settings').all()).results);
+}
+
+// ---------- year bars ----------
+// A bar is earned at each milestone of tournament years bowled. The year she reached it is her Nth year bowled.
+// When the old sheet's count is higher than the list of years (early years never listed), the missing years
+// are counted first, so a milestone inside them was reached "before the records" and is assumed given.
+
+function barStatus(years, legacy, cfg, barHonors) {
+  const ys = [...new Set(years)].sort((a, b) => a - b);
+  const count = Math.max(ys.length, legacy || 0);
+  const offset = Math.max(0, count - ys.length);
+  const byMilestone = {};
+  for (const h of barHonors) if (h.milestone) byMilestone[h.milestone] = h;
+  const list = [];
+  for (const m of cfg.milestones) {
+    const h = byMilestone[m];
+    if (m > count) { if (h) list.push({ milestone: m, status: h.year ? 'given' : 'owed', given_year: h.year, honor_id: h.id, reached: null }); continue; }
+    const idx = m - offset - 1;
+    const reached = idx >= 0 ? ys[idx] : null;
+    let status;
+    if (h) status = h.year ? 'given' : 'owed';
+    else if (reached == null || reached < cfg.tracked_from) status = 'assumed';
+    else status = 'due';
+    list.push({ milestone: m, reached, status, given_year: h ? h.year : null, honor_id: h ? h.id : null });
+  }
+  const next = cfg.milestones.find((m) => m > count) || null;
+  return { count, list, next, next_in: next ? next - count : null };
+}
+
+async function barsOverview(db, params) {
+  const cfg = barSettings((await db.prepare('SELECT key, value FROM settings').all()).results);
+  const region = params.get('region') || '';
+  const club = intOrNull(params.get('club'));
+  const [rows, hon, latest] = await db.batch([
+    db.prepare(
+      `SELECT b.id, b.gg_number, b.first_name, b.last_name, b.legacy_years_bowled, b.status, c.name AS club, c.region,
+              (SELECT group_concat(year) FROM bowler_years y WHERE y.bowler_id = b.id) AS years
+       FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id
+       WHERE b.status <> 'deceased' ${region ? 'AND c.region = ?' : ''} ${club ? 'AND b.club_id = ?' : ''}
+         AND (b.legacy_years_bowled > 0 OR EXISTS (SELECT 1 FROM bowler_years y WHERE y.bowler_id = b.id))`
+    ).bind(...[region, club].filter(Boolean)),
+    db.prepare("SELECT * FROM honors WHERE kind = 'bar' AND bowler_id IS NOT NULL"),
+    db.prepare('SELECT max(year) AS y FROM bowler_years'),
+  ]);
+  const barsBy = {};
+  for (const h of hon.results) (barsBy[h.bowler_id] ||= []).push(h);
+  const lastYear = latest.results[0].y || new Date().getFullYear();
+  const nextYear = lastYear + 1;
+  const due = [], upcoming = [];
+  for (const r of rows.results) {
+    const ys = r.years ? r.years.split(',').map(Number) : [];
+    const st = barStatus(ys, r.legacy_years_bowled, cfg, barsBy[r.id] || []);
+    const base = { id: r.id, gg_number: r.gg_number, name: `${r.first_name} ${r.last_name}`.trim(), club: r.club, region: r.region,
+      years_bowled: st.count, last_year: ys.length ? Math.max(...ys) : null };
+    for (const b of st.list) if (b.status === 'due' || b.status === 'owed') due.push({ ...base, milestone: b.milestone, reached: b.reached, owed: b.status === 'owed', honor_id: b.honor_id });
+    if (st.next_in === 1) upcoming.push({ ...base, milestone: st.next, recent: !!base.last_year && base.last_year >= lastYear - 2 });
+  }
+  const sort = (x, y) => x.milestone - y.milestone || x.name.localeCompare(y.name);
+  due.sort(sort);
+  upcoming.sort((x, y) => (y.recent - x.recent) || sort(x, y));
+  const { results: given } = await db.prepare(
+    `SELECT h.*, b.first_name, b.last_name, b.gg_number FROM honors h JOIN bowlers b ON b.id = h.bowler_id
+     WHERE h.kind = 'bar' AND h.year IS NOT NULL ORDER BY h.year DESC, h.id DESC LIMIT 300`
+  ).all();
+  return { settings: cfg, last_year: lastYear, next_year: nextYear, due, upcoming, given };
+}
+
+async function giveBars(db, ctx, data) {
+  const year = intOrNull(data.year);
+  if (!year || year < 1957 || year > 2100) throw new HttpError(400, 'Enter the year the bars were handed out.');
+  const items = (Array.isArray(data.items) ? data.items : []).slice(0, 1000);
+  if (!items.length) throw new HttpError(400, 'Pick at least one bar.');
+  const stmts = [];
+  for (const it of items) {
+    const bid = toId(it.bowler_id), m = intOrNull(it.milestone);
+    if (!m) continue;
+    stmts.push(db.prepare("DELETE FROM honors WHERE kind = 'bar' AND bowler_id = ? AND milestone = ?").bind(bid, m));
+    stmts.push(db.prepare("INSERT INTO honors (bowler_id, kind, year, title, milestone, created_by) VALUES (?, 'bar', ?, ?, ?, ?)")
+      .bind(bid, year, `${m}-year bar`, m, ctx.name));
+  }
+  await db.batch(stmts);
+  const counts = {};
+  for (const it of items) counts[it.milestone] = (counts[it.milestone] || 0) + 1;
+  await log(db, ctx, 'bars.give', 'bars', year, `Marked ${items.length} year bar${items.length === 1 ? '' : 's'} as given in ${year}: ${Object.entries(counts).map(([m, n]) => `${n}× ${m}-year`).join(', ')}`);
+  if (items.length === 1) {
+    const b = await db.prepare('SELECT first_name, last_name FROM bowlers WHERE id = ?').bind(items[0].bowler_id).first();
+    if (b) await log(db, ctx, 'bars.give', 'bowler', items[0].bowler_id, `${b.first_name} ${b.last_name}: ${items[0].milestone}-year bar given in ${year}`);
+  }
+  return { ok: true, given: items.length };
+}
+
+// Mark a bar as owed (e.g. reached before tracking began but never handed out).
+async function oweBar(db, ctx, data) {
+  const bid = toId(data.bowler_id), m = intOrNull(data.milestone);
+  if (!m) throw new HttpError(400, 'Which bar?');
+  const b = await db.prepare('SELECT first_name, last_name FROM bowlers WHERE id = ?').bind(bid).first();
+  if (!b) throw new HttpError(404, 'Bowler not found.');
+  await db.batch([
+    db.prepare("DELETE FROM honors WHERE kind = 'bar' AND bowler_id = ? AND milestone = ?").bind(bid, m),
+    db.prepare("INSERT INTO honors (bowler_id, kind, year, title, milestone, detail, created_by) VALUES (?, 'bar', NULL, ?, ?, 'owed', ?)").bind(bid, `${m}-year bar`, m, ctx.name),
+  ]);
+  await log(db, ctx, 'bars.owe', 'bowler', bid, `${b.first_name} ${b.last_name}: ${m}-year bar marked as still owed`);
+  return { ok: true };
+}
+
+// ---------- honors & awards ----------
+
+const HONOR_KINDS = { hall_of_fame: 'Hall of Fame', champion: 'Champion', game: 'High game', series: 'High series', bar: 'Year bar', other: 'Other honor' };
+
+async function listHonors(db, params) {
+  const where = [], binds = [];
+  const kind = params.get('kind');
+  if (kind && HONOR_KINDS[kind]) { where.push('h.kind = ?'); binds.push(kind); } else where.push("h.kind <> 'bar'");
+  const year = intOrNull(params.get('year'));
+  if (year) { where.push('h.year = ?'); binds.push(year); }
+  if (params.get('unlinked') === '1') where.push('h.bowler_id IS NULL');
+  const q = clip(params.get('q'), 80).toLowerCase().replace(/[%_]/g, '');
+  if (q) { where.push("(lower(h.name) LIKE ? OR lower(b.first_name || ' ' || b.last_name) LIKE ? OR lower(h.title) LIKE ? OR lower(h.detail) LIKE ?)"); binds.push(...Array(4).fill(`%${q}%`)); }
+  const [list, counts] = await db.batch([
+    db.prepare(
+      `SELECT h.*, b.first_name, b.last_name, b.gg_number, c.name AS club FROM honors h
+       LEFT JOIN bowlers b ON b.id = h.bowler_id LEFT JOIN clubs c ON c.id = b.club_id
+       WHERE ${where.join(' AND ')} ORDER BY h.year DESC, h.kind, h.title, h.id LIMIT 2000`
+    ).bind(...binds),
+    db.prepare("SELECT kind, count(*) AS n, sum(bowler_id IS NULL) AS unlinked FROM honors WHERE kind <> 'bar' GROUP BY kind"),
+  ]);
+  return { honors: list.results, counts: counts.results, kinds: HONOR_KINDS };
+}
+
+async function saveHonor(db, ctx, id, data) {
+  const kind = String(data.kind || '');
+  if (!HONOR_KINDS[kind]) throw new HttpError(400, 'Pick what kind of honor it is.');
+  const bowlerId = data.bowler_id ? toId(data.bowler_id) : null;
+  const name = clip(data.name, 120);
+  if (!bowlerId && !name) throw new HttpError(400, 'Pick the bowler (or type a name).');
+  const year = intOrNull(data.year);
+  if (kind !== 'bar' && (!year || year < 1950 || year > 2100)) throw new HttpError(400, 'Enter the year.');
+  const v = {
+    bowler_id: bowlerId, name: bowlerId ? '' : name, kind, year, title: clip(data.title, 120), milestone: intOrNull(data.milestone),
+    score: intOrNull(data.score), on_date: clip(data.on_date, 10), detail: clip(data.detail, 300),
+  };
+  if (kind === 'game' && v.score != null && (v.score < 1 || v.score > 300)) throw new HttpError(400, 'A game score is 1–300.');
+  if (kind === 'series' && v.score != null && (v.score < 1 || v.score > 900)) throw new HttpError(400, 'A series score is 1–900.');
+  let before = null;
+  if (id) {
+    before = await db.prepare('SELECT * FROM honors WHERE id = ?').bind(id).first();
+    if (!before) throw new HttpError(404, 'Honor not found.');
+    await db.prepare('UPDATE honors SET bowler_id = ?, name = ?, kind = ?, year = ?, title = ?, milestone = ?, score = ?, on_date = ?, detail = ? WHERE id = ?')
+      .bind(v.bowler_id, v.name, v.kind, v.year, v.title, v.milestone, v.score, v.on_date, v.detail, id).run();
+  } else {
+    const row = await db.prepare('INSERT INTO honors (bowler_id, name, kind, year, title, milestone, score, on_date, detail, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id')
+      .bind(v.bowler_id, v.name, v.kind, v.year, v.title, v.milestone, v.score, v.on_date, v.detail, ctx.name).first();
+    id = row.id;
+  }
+  const who = bowlerId ? await db.prepare('SELECT first_name, last_name FROM bowlers WHERE id = ?').bind(bowlerId).first() : null;
+  const whoName = who ? `${who.first_name} ${who.last_name}` : name;
+  const what = [HONOR_KINDS[kind], v.title, v.score != null ? v.score : '', v.year].filter((x) => x !== '' && x != null).join(', ');
+  if (bowlerId) await log(db, ctx, before ? 'honor.update' : 'honor.add', 'bowler', bowlerId, `${whoName}: ${before ? (before.bowler_id ? 'updated' : 'linked') : 'added'} honor (${what})`);
+  else await log(db, ctx, before ? 'honor.update' : 'honor.add', 'honor', id, `${before ? 'Updated' : 'Added'} honor for ${whoName} (${what})`);
+  // a logged 200 game raises her 200-game count if the count is lower
+  if (kind === 'game' && bowlerId && (v.score ?? 0) >= 200 && !before) {
+    await db.prepare(`UPDATE bowlers SET games_200 = max(games_200, (SELECT count(*) FROM honors WHERE kind = 'game' AND bowler_id = ? AND score >= 200)) WHERE id = ?`).bind(bowlerId, bowlerId).run();
+  }
+  return db.prepare('SELECT * FROM honors WHERE id = ?').bind(id).first();
+}
+
+async function deleteHonor(db, ctx, id) {
+  const h = await db.prepare('SELECT h.*, b.first_name, b.last_name FROM honors h LEFT JOIN bowlers b ON b.id = h.bowler_id WHERE h.id = ?').bind(id).first();
+  if (!h) throw new HttpError(404, 'Honor not found.');
+  await db.prepare('DELETE FROM honors WHERE id = ?').bind(id).run();
+  const whoName = h.bowler_id ? `${h.first_name} ${h.last_name}` : h.name;
+  await log(db, ctx, 'honor.delete', h.bowler_id ? 'bowler' : 'honor', h.bowler_id || id,
+    `${whoName}: removed ${HONOR_KINDS[h.kind] || h.kind}${h.title ? ` (${h.title})` : ''}${h.year ? `, ${h.year}` : h.kind === 'bar' ? ' (owed)' : ''}`);
+  return { ok: true };
+}
+
+// ---------- mailing lists ----------
+
+async function mailingList(db, params) {
+  const where = ["b.status <> 'deceased'"], binds = [];
+  if (params.get('who') === 'active') where.push("b.status = 'active'");
+  if (params.get('who') === 'not_moved') where.push("b.status NOT IN ('moved', 'inactive')");
+  const since = intOrNull(params.get('since'));
+  if (since) { where.push('b.id IN (SELECT bowler_id FROM bowler_years WHERE year >= ?)'); binds.push(since); }
+  const region = params.get('region');
+  if (region) { where.push('c.region = ?'); binds.push(region); }
+  const club = intOrNull(params.get('club'));
+  if (club) { where.push('b.club_id = ?'); binds.push(club); }
+  const need = params.get('need');
+  const { results } = await db.prepare(
+    `SELECT b.id, b.gg_number, b.first_name, b.last_name, b.address, b.city, b.state, b.zip, b.email, b.phone, b.status,
+            c.name AS club, c.region, (SELECT max(year) FROM bowler_years y WHERE y.bowler_id = b.id) AS last_year
+     FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id
+     WHERE ${where.join(' AND ')} ORDER BY b.last_name COLLATE NOCASE, b.first_name COLLATE NOCASE LIMIT 20000`
+  ).bind(...binds).all();
+  const hasAddr = (r) => !!(r.address && r.city && r.zip);
+  const out = need === 'address' ? results.filter(hasAddr) : need === 'email' ? results.filter((r) => r.email) : results;
+  return {
+    rows: out, total: results.length,
+    with_address: results.filter(hasAddr).length, with_email: results.filter((r) => r.email).length,
+  };
+}
+
+// ---------- in memoriam ----------
+
+function deathYear(b) {
+  const d = String(b.deceased_date || '').match(/^(\d{4})/);
+  if (d) return Number(d[1]);
+  // only read a date written after the word "deceased" ("1998, deceased" is a year bowled, not the year she passed)
+  const raw = String(b.status_note || '');
+  const at = raw.toLowerCase().indexOf('deceas');
+  const t = at >= 0 ? raw.slice(at) : raw;
+  const two = (yy) => { const n = Number(yy); return n <= new Date().getFullYear() % 100 ? 2000 + n : 1900 + n; };
+  let m = t.match(/\b(19[5-9]\d|20\d\d)\b/);
+  if (m) return Number(m[1]);
+  m = t.match(/\b\d{1,2}[/.-]\d{1,2}[/.-](\d{2})\b/);
+  if (m) return two(m[1]);
+  m = t.match(/\b\d{1,2}[/.-](\d{2})\b/);
+  if (m) return two(m[1]);
+  return null;
+}
+
+async function memoriam(db) {
+  const { results } = await db.prepare(
+    `SELECT b.id, b.gg_number, b.first_name, b.last_name, b.previous_names, b.deceased_date, b.status_note, b.qualified_date,
+            b.original_member, b.legacy_years_bowled, c.name AS club, c.region,
+            (SELECT count(*) FROM bowler_years y WHERE y.bowler_id = b.id) AS listed_years
+     FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id WHERE b.status = 'deceased'
+     ORDER BY b.last_name COLLATE NOCASE, b.first_name COLLATE NOCASE`
+  ).all();
+  return results.map((r) => ({ ...r, year: deathYear(r), years_bowled: Math.max(r.listed_years, r.legacy_years_bowled || 0) }));
+}
+
+// ---------- annual report ----------
+
+async function annualReport(db, year) {
+  const latest = (await db.prepare('SELECT max(year) AS y FROM bowler_years').first()).y || new Date().getFullYear();
+  const Y = year || latest;
+  const cfg = barSettings((await db.prepare('SELECT key, value FROM settings').all()).results);
+  const [trend, bowled, newMembers, apps, honorsY, top, regions, barsGiven] = await db.batch([
+    db.prepare('SELECT year, count(*) AS n FROM bowler_years WHERE year BETWEEN ? AND ? GROUP BY year ORDER BY year').bind(Y - 11, Y),
+    db.prepare(
+      `SELECT b.id, b.gg_number, b.first_name, b.last_name, b.legacy_years_bowled, c.name AS club, c.region,
+              (SELECT group_concat(year) FROM bowler_years y2 WHERE y2.bowler_id = b.id) AS years
+       FROM bowler_years y JOIN bowlers b ON b.id = y.bowler_id LEFT JOIN clubs c ON c.id = b.club_id WHERE y.year = ?`
+    ).bind(Y),
+    db.prepare(
+      `SELECT b.id, b.gg_number, b.first_name, b.last_name, b.qualified_date, b.qualifying_score, c.name AS club, c.region
+       FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id WHERE substr(b.qualified_date, 1, 4) = ? ORDER BY b.qualified_date`
+    ).bind(String(Y)),
+    db.prepare("SELECT status, count(*) AS n FROM applications WHERE status <> 'uploading' AND substr(datetime(submitted_at / 1000, 'unixepoch'), 1, 4) = ? GROUP BY status").bind(String(Y)),
+    db.prepare(
+      `SELECT h.*, b.first_name, b.last_name, c.name AS club FROM honors h LEFT JOIN bowlers b ON b.id = h.bowler_id
+       LEFT JOIN clubs c ON c.id = b.club_id WHERE h.year = ? AND h.kind <> 'bar' ORDER BY h.kind, h.title`
+    ).bind(Y),
+    db.prepare(
+      `SELECT r.total, r.event1, r.event2, r.event3, b.id, b.first_name, b.last_name, c.name AS club FROM results r
+       JOIN bowlers b ON b.id = r.bowler_id LEFT JOIN clubs c ON c.id = b.club_id
+       WHERE r.year = ? AND r.total IS NOT NULL ORDER BY r.total DESC LIMIT 10`
+    ).bind(Y),
+    db.prepare(
+      `SELECT ifnull(nullif(c.region, ''), 'No region') AS region, count(*) AS n FROM bowler_years y JOIN bowlers b ON b.id = y.bowler_id
+       LEFT JOIN clubs c ON c.id = b.club_id WHERE y.year = ? GROUP BY 1 ORDER BY 2 DESC`
+    ).bind(Y),
+    db.prepare("SELECT milestone, count(*) AS n FROM honors WHERE kind = 'bar' AND year = ? GROUP BY milestone ORDER BY milestone").bind(Y),
+  ]);
+  const bowlers = bowled.results.map((r) => {
+    const ys = r.years ? r.years.split(',').map(Number).sort((a, b) => a - b) : [];
+    const count = Math.max(ys.length, r.legacy_years_bowled || 0);
+    const missingEarly = count > ys.length;
+    const nth = ys.indexOf(Y) + 1 + (count - ys.length); // which year this was for her
+    return { id: r.id, gg_number: r.gg_number, name: `${r.first_name} ${r.last_name}`.trim(), club: r.club, region: r.region,
+      years_bowled: count, nth, first_time: !missingEarly && ys[0] === Y };
+  });
+  const earned = {};
+  for (const b of bowlers) if (cfg.milestones.includes(b.nth)) (earned[b.nth] ||= []).push(b.name);
+  const lost = (await memoriam(db)).filter((m) => m.year === Y);
+  const prev = trend.results.find((t) => t.year === Y - 1);
+  return {
+    year: Y, latest_year: latest,
+    tournament: {
+      bowled: bowlers.length, previous: prev ? prev.n : null, trend: trend.results, by_region: regions.results,
+      first_timers: bowlers.filter((b) => b.first_time).sort((a, b) => a.name.localeCompare(b.name)),
+      longest: [...bowlers].sort((a, b) => b.years_bowled - a.years_bowled || a.name.localeCompare(b.name)).slice(0, 10),
+      top_totals: top.results,
+    },
+    members: { new_members: newMembers.results, applications: apps.results, lost },
+    bars: { earned: Object.entries(earned).map(([m, names]) => ({ milestone: Number(m), count: names.length, names: names.sort() })).sort((a, b) => a.milestone - b.milestone), given: barsGiven.results },
+    honors: honorsY.results,
+  };
+}
+
+
+// One-time: bring the Hall of Fame and past champions that are typed into the public site into Honors,
+// linked to member records where the name matches exactly one person (the club helps break ties).
+// Team titles aren't imported (no individual names); doubles winners listed by initial link only when
+// initial + last name + club match exactly one member.
+async function importPublicHonors(env, ctx) {
+  const db = env.DB;
+  const existing = (await db.prepare("SELECT count(*) AS n FROM honors WHERE kind IN ('hall_of_fame', 'champion')").first()).n;
+  if (existing) throw new HttpError(409, 'Hall of Fame or champion honors are already in the portal, so the import was not run again.');
+  const asset = async (path) => (await env.ASSETS.fetch(new Request(`https://assets.local${path}`))).text();
+
+  // champions-data.js: window.GUSSIE_CHAMPIONS={ years:[...], titles:[...] };
+  let champ = { titles: [] };
+  try {
+    const src = await asset('/champions-data.js');
+    const obj = src.slice(src.indexOf('{', src.indexOf('GUSSIE_CHAMPIONS')), src.lastIndexOf('}') + 1)
+      .replace(/([{,]\s*)(years|titles)\s*:/g, '$1"$2":').replace(/,\s*([\]}])/g, '$1');
+    champ = JSON.parse(obj);
+  } catch (e) { console.log('champions parse failed', e && e.message); }
+
+  // Hall of Fame list on index.html
+  const html = await asset('/index.html');
+  const hof = [];
+  for (const g of html.matchAll(/data-hof-year="(\d{4})"[\s\S]*?<\/section>/g)) {
+    for (const li of g[0].matchAll(/<li[^>]*><strong>([^<]+)<\/strong><span>([^<]*)<\/span><\/li>/g)) hof.push({ year: Number(g[1]), name: li[1].trim(), community: li[2].trim() });
+  }
+
+  const { results: people } = await db.prepare(
+    'SELECT b.id, b.first_name, b.last_name, b.previous_names, c.name AS club FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id'
+  ).all();
+  const n = (x) => String(x || '').toLowerCase().replace(/[’'.]/g, '').replace(/\s+/g, ' ').trim();
+  const lastNames = (p) => [p.last_name, ...String(p.previous_names || '').split(',')].map(n).filter(Boolean);
+  function match(full, place) {
+    const words = n(full).split(' ');
+    if (words.length < 2) return null;
+    const first = words[0], last = words.slice(1).join(' ');
+    const initial = first.length === 1;
+    const cands = people.filter((p) => lastNames(p).some((l) => l === last || l.split(/[\s-]/).includes(words[words.length - 1]))
+      && (initial ? n(p.first_name).startsWith(first) : (n(p.first_name).split(' ').includes(first) || firstForms(p.first_name).has(first))));
+    const town = n(place);
+    const sameClub = town ? cands.filter((p) => n(p.club) && (n(p.club).includes(town) || town.includes(n(p.club).replace(/ (co|county)$/, '')))) : [];
+    if (initial) return sameClub.length === 1 ? sameClub[0].id : null;
+    if (cands.length === 1) return cands[0].id;
+    return sameClub.length === 1 ? sameClub[0].id : null;
+  }
+
+  const EV = { singles: 'Singles', doubles: 'Doubles', ae_scratch: 'All Events Scratch', ae_hdcp: 'All Events Handicap' };
+  const rows = [];
+  for (const h of hof) {
+    const id = h.name.toLowerCase() === 'members' ? null : match(h.name, h.community);
+    rows.push({ bowler_id: id, name: h.name.toLowerCase() === 'members' ? `${h.community} members` : h.name, kind: 'hall_of_fame', year: h.year,
+      title: 'Hall of Fame inductee', score: null, detail: h.community });
+  }
+  let teams = 0;
+  for (const t of champ.titles || []) {
+    if (t.event === 'team' || !Array.isArray(t.names)) { teams++; continue; }
+    const label = `${EV[t.event] || t.event}, Division ${t.div}${t.tie ? ' (tie)' : ''}`;
+    t.names.forEach((nm, i) => {
+      const assoc = t.assocs && (t.assocs.length === t.names.length ? t.assocs[i] : t.assocs[0]);
+      const partner = t.event === 'doubles' ? t.names.filter((_, j) => j !== i).join(', ') : '';
+      rows.push({ bowler_id: match(nm, assoc), name: nm, kind: 'champion', year: t.year, title: label, score: t.score ?? null,
+        detail: [assoc, partner && `with ${partner}`].filter(Boolean).join(' · ') });
+    });
+  }
+  const stmts = rows.map((r) => db.prepare('INSERT INTO honors (bowler_id, name, kind, year, title, score, detail, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind(r.bowler_id, r.name, r.kind, r.year, r.title, r.score, r.detail, `Import (${ctx.name})`));
+  for (let i = 0; i < stmts.length; i += 100) await db.batch(stmts.slice(i, i + 100));
+  const linked = rows.filter((r) => r.bowler_id).length;
+  await log(db, ctx, 'honor.import', 'honor', null,
+    `Imported ${rows.length} honors from the public site (${hof.length} Hall of Fame, ${rows.length - hof.length} champion titles); ${linked} linked to members, ${rows.length - linked} to link by hand`);
+  return { imported: rows.length, linked, unlinked: rows.length - linked, hall_of_fame: hof.length, champions: rows.length - hof.length, teams_skipped: teams };
 }

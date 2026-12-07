@@ -64,7 +64,7 @@
   function lockForViewers(root = app) {
     if (can('edit')) return;
     root.querySelectorAll('input:not([type=search]):not(.keep-on), select:not(.keep-on), textarea').forEach((el) => {
-      if (el.closest('.toolbar, .search, #filters, #pwf, #quick')) return; // filters and your own password still work
+      if (el.closest('.toolbar, .search, #filters, #pwf, #quick, #lf') || el.id === 'ry') return; // filters, pickers and your own password still work
       el.disabled = true;
     });
   }
@@ -87,6 +87,12 @@
     return `<option value="">${esc(blankLabel)}</option>` + clubsCache
       .map((c) => `<option value="${c.id}"${String(c.id) === String(selected) ? ' selected' : ''}>${esc(c.name)}</option>`).join('');
   }
+
+  const REGIONS = ['Eastern', 'Central', 'Western'];
+  function regionOptions(selected, blankLabel = '— None —') {
+    return `<option value="">${esc(blankLabel)}</option>` + REGIONS.map((r) => `<option${r === selected ? ' selected' : ''}>${r}</option>`).join('');
+  }
+  const clubName = (id) => (clubsCache.find((c) => String(c.id) === String(id)) || {}).name || '';
 
   function statusTag(s) {
     if (!s) return '';
@@ -168,6 +174,13 @@
       else if (view === 'tournaments') await tournaments();
       else if (view === 'tournament') await tournament(Number(arg));
       else if (view === 'averages') await averages();
+      else if (view === 'records') await recordsHub();
+      else if (view === 'clubs') await clubsPage();
+      else if (view === 'bars') await barsPage(query);
+      else if (view === 'honors') await honorsPage(query);
+      else if (view === 'lists') await listsPage(query);
+      else if (view === 'memoriam') await memoriamPage(query);
+      else if (view === 'report') await reportPage(query);
       else if (view === 'account') await account(query);
       else if (view === 'applications') await applications(query);
       else if (view === 'application') await application(Number(arg));
@@ -277,6 +290,7 @@
       <form id="filters" class="search" autocomplete="off">
         <input name="q" type="search" value="${esc(q)}" placeholder="Name, previous name, GG# or USBC #" aria-label="Search bowlers">
         <select name="club" aria-label="Club">${clubOptions(club, 'All clubs')}</select>
+        <select name="region" aria-label="Region">${regionOptions(query.get('region') || '', 'All regions')}</select>
         <select name="status" aria-label="Status">
           <option value="">Any status</option>
           ${['active', 'inactive', 'moved', 'deceased'].map((s) => `<option value="${s}"${s === status ? ' selected' : ''}>${STATUS_LABEL[s]}</option>`).join('')}
@@ -302,7 +316,7 @@
     const f = $('#filters');
     let latest = 0;
     const load = async () => {
-      const params = new URLSearchParams({ q: f.q.value.trim(), club: f.club.value, status: f.status.value, flag: f.flag.value, page });
+      const params = new URLSearchParams({ q: f.q.value.trim(), club: f.club.value, region: f.region.value, status: f.status.value, flag: f.flag.value, page });
       for (const [k, v] of [...params]) if (!v || (k === 'page' && v === '1')) params.delete(k);
       // update the address without redrawing the page (back button still returns to this search)
       history.replaceState(null, '', `#/bowlers${params.toString() ? '?' + params : ''}`);
@@ -378,7 +392,8 @@
     const tabs = [
       { key: 'profile', label: 'Profile' },
       { key: 'bowling', label: 'Years &amp; average', n: yearsBowled || '' },
-      ...(isNew ? [] : [{ key: 'scores', label: 'Scores', n: data.results.length || '' }, { key: 'history', label: 'History' }]),
+      ...(isNew ? [] : [{ key: 'honors', label: 'Honors &amp; bars', n: (data.honors || []).filter((h) => h.kind !== 'bar').length || '' },
+        { key: 'scores', label: 'Scores', n: data.results.length || '' }, { key: 'history', label: 'History' }]),
       ...(isNew || !can('merge') ? [] : [{ key: 'merge', label: 'Merge' }]),
     ];
 
@@ -419,6 +434,7 @@
             </select></div>
             ${f('qualified_date', 'Qualified', { ph: 'YYYY-MM-DD or YYYY' })}${f('qualifying_score', 'Qualifying game / series', { type: 'number' })}
             ${f('status_note', 'Status note', { ph: 'e.g. deceased March 2, 1997' })}
+            ${f('deceased_date', 'Date of passing', { ph: 'YYYY-MM-DD or YYYY' })}
             <label class="check"><input type="checkbox" name="original_member"${b.original_member ? ' checked' : ''}> Original Member (OM)</label>
           </div>
           <div class="sub">Contact</div>
@@ -452,6 +468,7 @@
           <thead><tr><th>Year</th><th class="num">Event 1</th><th class="num">Event 2</th><th class="num">Event 3</th><th class="num">Total</th><th>Placing</th><th>Award</th></tr></thead><tbody>
           ${data.results.map((r) => `<tr><td><a href="#/tournament/${r.year}">${r.year}</a></td><td class="num">${r.event1 ?? ''}</td><td class="num">${r.event2 ?? ''}</td><td class="num">${r.event3 ?? ''}</td><td class="num"><b>${r.total ?? ''}</b></td><td>${esc(r.placing)}</td><td>${esc(r.award)}</td></tr>`).join('')}
           </tbody></table></div>` : '<div class="card muted">No scores on record yet. Scores come in from a tournament year’s standings.</div>')}
+      ${isNew ? '' : panel('bowler', 'honors', `<div id="honorsbox">${bowlerHonorsHtml(data)}</div>`)}
       ${isNew ? '' : panel('bowler', 'history', '<div id="hist"><p class="muted small">Loading…</p></div>')}
       ${isNew || !can('merge') ? '' : panel('bowler', 'merge', `<div class="card">
           <h3>Same person as another record?</h3>
@@ -470,6 +487,7 @@
       } catch (err) { box.innerHTML = `<div class="note red">${esc(err.message)}</div>`; }
     };
     wireTabs('bowler', (k) => { if (k === 'history') loadHistory(); });
+    if (!isNew) wireBowlerHonors(id, data);
     if (tabMemory.bowler === 'history') loadHistory();
 
     const drawYears = () => {
@@ -951,6 +969,431 @@
     }
   }
 
+  // ---------- records hub ----------
+  async function recordsHub() {
+    setNav('records');
+    const cards = [
+      ['#/bars', 'Year bars', 'Who’s owed a bar, who’ll earn one at the next tournament, and bars handed out.'],
+      ['#/honors', 'Honors & awards', 'Hall of Fame, champions, high games and series, on each member’s record.'],
+      ['#/lists', 'Mailing lists', 'Pick who to reach, then download a spreadsheet, print mailing labels or copy emails.'],
+      ['#/memoriam', 'In memoriam', 'Members who have passed, by year, ready for the program or the annual meeting.'],
+      ['#/report', 'Annual report', 'One printable page per tournament year: turnout, new members, bars, honors.'],
+      ['#/averages', '27-game averages', 'Everyone’s average for tournament entry, with a CSV download.'],
+      ['#/clubs', 'Clubs & regions', 'The local clubs and which region (Eastern, Central, Western) each is in.'],
+    ];
+    app.innerHTML = `<div class="pagehead"><div class="title"><h1>Club records</h1></div></div>
+      <div class="queues">${cards.map(([href, t, d]) => `<a class="card queue" href="${href}" style="text-decoration:none;color:inherit">
+        <h2 style="margin-bottom:6px">${t}</h2><p class="small muted">${d}</p><span class="btn small ghost">Open</span></a>`).join('')}</div>`;
+  }
+  const printBtn = '<button type="button" class="ghost small" onclick="window.print()">Print</button>';
+
+  // ---------- clubs & regions ----------
+  async function clubsPage() {
+    setNav('records');
+    const list = await getClubs(true);
+    const unset = list.filter((c) => !c.region).length;
+    app.innerHTML = `
+      <div class="pagehead"><div class="title"><a class="crumb" href="#/records">← Records</a><h1>Clubs &amp; regions</h1><span class="muted small">${list.length} clubs${unset ? ` · ${unset} without a region` : ''}</span></div></div>
+      ${unset ? '<div class="note">Regions were filled in from where each club is. Please check them, and set the clubs left blank.</div>' : ''}
+      <div class="table-wrap scroll"><table><thead><tr><th>Club</th><th>Region</th><th class="num">Members on record</th><th class="num">Bowled in the last 5 years</th></tr></thead><tbody>
+        ${list.map((c) => `<tr data-c="${c.id}"><td><a href="#/bowlers?club=${c.id}">${esc(c.name)}</a></td>
+          <td><select class="reg" aria-label="Region for ${esc(c.name)}" style="width:auto">${regionOptions(c.region, '— Not set —')}</select></td>
+          <td class="num">${fmtNum(c.bowlers)}</td><td class="num">${fmtNum(c.recent)}</td></tr>`).join('')}
+      </tbody></table></div>`;
+    $$('select.reg').forEach((sel) => sel.addEventListener('change', async () => {
+      const id = sel.closest('tr').dataset.c;
+      try { await api(`clubs/${id}`, { method: 'PUT', body: { region: sel.value } }); toast('Region saved'); clubsCache = null; } catch (err) { toast(err.message, true); }
+    }));
+  }
+
+  // ---------- year bars ----------
+  async function barsPage(query) {
+    setNav('records');
+    const region = query.get('region') || '', club = query.get('club') || '';
+    const d = await api(`bars?region=${encodeURIComponent(region)}&club=${encodeURIComponent(club)}`);
+    const cfg = d.settings;
+    const owedN = d.due.filter((x) => x.owed).length;
+    const tabs = [
+      { key: 'due', label: 'Owed now', n: d.due.length, warn: d.due.length > 0 },
+      { key: 'upcoming', label: `Coming up in ${d.next_year}`, n: d.upcoming.length },
+      { key: 'given', label: 'Handed out', n: d.given.length || '' },
+      { key: 'settings', label: 'How bars work' },
+    ];
+    const row = (x, check) => `<tr>${check ? `<td><input type="checkbox" class="pick" data-b="${x.id}" data-m="${x.milestone}" aria-label="Select ${esc(x.name)}"></td>` : ''}
+      <td><b>${x.milestone}-year</b></td><td><a href="#/bowler/${x.id}">${esc(x.name)}</a> <span class="small muted">#${esc(x.gg_number ?? '?')}</span></td>
+      <td class="hide-sm">${esc(x.club || '')}</td><td class="hide-sm">${esc(x.region || '')}</td><td class="num">${x.years_bowled}</td>`;
+    app.innerHTML = `
+      <div class="pagehead"><div class="title"><a class="crumb" href="#/records">← Records</a><h1>Year bars</h1>
+        <span class="muted small">Bars at ${cfg.milestones.join(', ')} years bowled</span></div>${printBtn}</div>
+      <div class="toolbar"><select id="breg" aria-label="Region">${regionOptions(region, 'All regions')}</select>
+        <select id="bclub" aria-label="Club">${clubOptions(club, 'All clubs')}</select></div>
+      ${tabsHtml('bars', tabs, 'due')}
+      ${panel('bars', 'due', d.due.length ? `
+        <div class="toolbar need-edit"><label class="check" style="margin:0"><input type="checkbox" id="all"> Select all</label>
+          <span class="small">Mark selected as handed out in</span><input id="gyear" type="number" value="${d.next_year}" style="width:90px;flex:none">
+          <button type="button" class="small" id="give">Mark given</button><span class="count" id="selcount"></span></div>
+        <div class="table-wrap scroll"><table><thead><tr><th class="need-edit"></th><th>Bar</th><th>Bowler</th><th class="hide-sm">Club</th><th class="hide-sm">Region</th><th class="num">Years</th><th>Why</th></tr></thead><tbody>
+          ${d.due.map((x) => `${row(x, can('edit'))}<td class="small">${x.owed ? '<span class="tag gold">Marked owed</span>' : `Reached in ${x.reached}`}</td></tr>`).join('')}
+        </tbody></table></div>
+        <p class="small muted">Bars reached at the ${cfg.tracked_from} tournament or later that haven’t been marked as handed out${owedN ? `, plus ${owedN} marked as owed on members’ records` : ''}.</p>`
+        : `<div class="card muted">No bars owed. Bars reached at the ${cfg.tracked_from} tournament or later show up here until they’re marked as handed out.</div>`)}
+      ${panel('bars', 'upcoming', d.upcoming.length ? `
+        <div class="toolbar"><span class="small muted">If they bowl in ${d.next_year}, they reach their next bar. Bowled in the last 3 tournaments first.</span>
+          <button type="button" class="ghost small" id="upcsv" style="margin-left:auto">Download CSV</button></div>
+        <div class="table-wrap scroll"><table><thead><tr><th>Bar</th><th>Bowler</th><th class="hide-sm">Club</th><th class="hide-sm">Region</th><th class="num">Years now</th><th class="num">Last bowled</th></tr></thead><tbody>
+          ${d.upcoming.map((x) => `${row(x, false)}<td class="num">${x.last_year ?? ''}${x.recent ? '' : ' <span class="small muted">(not recently)</span>'}</td></tr>`).join('')}
+        </tbody></table></div>` : `<div class="card muted">No one is one year away from a bar.</div>`)}
+      ${panel('bars', 'given', d.given.length ? `<div class="table-wrap scroll"><table><thead><tr><th>Year given</th><th>Bar</th><th>Bowler</th><th>Recorded by</th></tr></thead><tbody>
+          ${d.given.map((g) => `<tr><td>${g.year}</td><td>${g.milestone}-year</td><td><a href="#/bowler/${g.bowler_id}">${esc(g.first_name)} ${esc(g.last_name)}</a> <span class="small muted">#${esc(g.gg_number ?? '?')}</span></td><td class="small muted">${esc(g.created_by)}</td></tr>`).join('')}
+        </tbody></table></div>` : '<div class="card muted">No bars recorded as handed out yet.</div>')}
+      ${panel('bars', 'settings', `<div class="card">
+        <p class="small">A bar is earned each time a member reaches one of these counts of state tournaments bowled. The year she reached it is her 5th, 10th, … year bowled.
+        Bars reached <b>before ${cfg.tracked_from}</b> are assumed to have been handed out, since there’s no record of them. If someone was missed, open her record → Honors and mark that bar as owed.</p>
+        <form id="bset" class="grid two-col" style="max-width:520px;margin-top:10px">
+          <div class="field"><label for="ms">Bars at (years bowled)</label><input id="ms" value="${esc(cfg.milestones.join(', '))}"></div>
+          <div class="field"><label for="tf">Track bars from the tournament in</label><input id="tf" type="number" value="${cfg.tracked_from}"></div>
+          <div class="need-edit"><button>Save</button></div>
+        </form></div>`)}`;
+    wireTabs('bars');
+    const go = () => { location.hash = `#/bars?region=${encodeURIComponent($('#breg').value)}&club=${encodeURIComponent($('#bclub').value)}`; };
+    $('#breg').addEventListener('change', go);
+    $('#bclub').addEventListener('change', go);
+    const upcsv = $('#upcsv');
+    if (upcsv) upcsv.addEventListener('click', () => downloadCsv(`gutter-gussie-bars-${d.next_year}.csv`,
+      [['Bar', 'GG#', 'Name', 'Club', 'Region', 'Years bowled now', 'Last bowled'], ...d.upcoming.map((x) => [`${x.milestone}-year`, x.gg_number, x.name, x.club, x.region, x.years_bowled, x.last_year])]));
+    $('#bset').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try { await api('settings', { method: 'PUT', body: { milestones: $('#ms').value, tracked_from: $('#tf').value } }); toast('Saved'); render(); } catch (err) { toast(err.message, true); }
+    });
+    const picks = () => $$('input.pick:checked');
+    const upd = () => { const n = picks().length; const el = $('#selcount'); if (el) el.textContent = n ? `${n} selected` : ''; };
+    $$('input.pick').forEach((c) => c.addEventListener('change', upd));
+    const all = $('#all');
+    if (all) all.addEventListener('change', () => { $$('input.pick').forEach((c) => { c.checked = all.checked; }); upd(); });
+    const give = $('#give');
+    if (give) give.addEventListener('click', async () => {
+      const items = picks().map((c) => ({ bowler_id: Number(c.dataset.b), milestone: Number(c.dataset.m) }));
+      if (!items.length) return toast('Select the bars that were handed out', true);
+      try { await api('bars/give', { method: 'POST', body: { year: $('#gyear').value, items } }); toast(`${items.length} bar${items.length === 1 ? '' : 's'} marked as given`); render(); } catch (err) { toast(err.message, true); }
+    });
+  }
+
+  // ---------- honors ----------
+  const HONOR_LABEL = { hall_of_fame: 'Hall of Fame', champion: 'Champion', game: 'High game', series: 'High series', other: 'Other', bar: 'Year bar' };
+  const honorWho = (h) => (h.bowler_id ? `<a href="#/bowler/${h.bowler_id}">${esc(h.first_name)} ${esc(h.last_name)}</a>${h.gg_number ? ` <span class="small muted">#${esc(h.gg_number)}</span>` : ''}`
+    : `${esc(h.name)} <span class="tag gold" title="Not linked to a member record yet">not linked</span>`);
+
+  // a little bowler finder used in forms: returns { input html, wire(fn) }
+  function bowlerPicker(id, current) {
+    return {
+      html: `<div class="field" style="position:relative"><label for="${id}">Bowler</label><input id="${id}" autocomplete="off" placeholder="Search name or GG#" value="${esc(current || '')}">
+        <div id="${id}-res" class="card" style="position:absolute;z-index:30;left:0;right:0;top:100%;padding:6px;margin:2px 0 0" hidden></div><input type="hidden" id="${id}-val"></div>`,
+      wire(onPick) {
+        const inp = $(`#${id}`), res = $(`#${id}-res`), val = $(`#${id}-val`);
+        let timer;
+        inp.addEventListener('input', () => {
+          val.value = '';
+          clearTimeout(timer);
+          const q = inp.value.trim();
+          if (q.length < 2) { res.hidden = true; return; }
+          timer = setTimeout(async () => {
+            const r = await api(`bowlers?q=${encodeURIComponent(q)}`);
+            res.innerHTML = r.bowlers.slice(0, 8).map((b) => `<button type="button" class="ghost small" style="display:block;width:100%;text-align:left;border:0;margin-bottom:2px" data-b="${b.id}">${esc(fullName(b))} <span class="muted">#${esc(b.gg_number ?? '?')} · ${esc(b.club || '')}</span></button>`).join('') || '<span class="small muted">No match. Leave it as a typed name.</span>';
+            res.hidden = false;
+            res.querySelectorAll('[data-b]').forEach((btn) => btn.addEventListener('click', () => {
+              const b = r.bowlers.find((x) => String(x.id) === btn.dataset.b);
+              val.value = b.id; inp.value = fullName(b); res.hidden = true;
+              if (onPick) onPick(b);
+            }));
+          }, 300);
+        });
+      },
+      value: () => ({ bowler_id: Number($(`#${id}-val`).value) || null, name: $(`#${id}`).value.trim() }),
+    };
+  }
+
+  function honorForm(h = {}, fixedBowler) {
+    const picker = fixedBowler ? null : bowlerPicker('hb', h.bowler_id ? `${h.first_name} ${h.last_name}` : h.name);
+    return {
+      picker,
+      html: `<form id="hf" class="card" autocomplete="off">
+        <div class="spread" style="margin-bottom:8px"><h3>${h.id ? 'Edit honor' : 'Add an honor'}</h3><button type="button" class="ghost small" id="hcancel">Cancel</button></div>
+        <div class="grid">
+          ${picker ? `<div class="span2">${picker.html}</div>` : ''}
+          <div class="field"><label for="hk">Kind</label><select id="hk">${Object.entries(HONOR_LABEL).filter(([k]) => k !== 'bar').map(([k, v]) => `<option value="${k}"${k === (h.kind || 'hall_of_fame') ? ' selected' : ''}>${v}</option>`).join('')}</select></div>
+          <div class="field"><label for="hy">Year</label><input id="hy" type="number" value="${esc(h.year ?? new Date().getFullYear())}"></div>
+          <div class="field span2"><label for="ht">Title</label><input id="ht" value="${esc(h.title || '')}" placeholder="e.g. Singles, Division 1 · or · Hall of Fame inductee"></div>
+          <div class="field"><label for="hs">Score</label><input id="hs" type="number" value="${esc(h.score ?? '')}"></div>
+          <div class="field"><label for="hd">Date</label><input id="hd" value="${esc(h.on_date || '')}" placeholder="YYYY-MM-DD"></div>
+          <div class="field span2"><label for="hx">Details</label><input id="hx" value="${esc(h.detail || '')}" placeholder="e.g. league and center, or partners"></div>
+        </div>
+        <div class="row" style="margin-top:10px"><button>${h.id ? 'Save' : 'Add honor'}</button>${h.id ? '<button type="button" class="danger small" id="hdel">Remove this honor</button>' : ''}</div>
+      </form>`,
+      read: (bowlerId) => ({
+        ...(fixedBowler ? { bowler_id: bowlerId } : picker.value()),
+        kind: $('#hk').value, year: $('#hy').value, title: $('#ht').value, score: $('#hs').value, on_date: $('#hd').value, detail: $('#hx').value,
+      }),
+    };
+  }
+
+  async function honorsPage(query) {
+    setNav('records');
+    const kind = query.get('kind') || '', q = query.get('q') || '', unlinked = query.get('unlinked') === '1';
+    const d = await api(`honors?kind=${kind}&q=${encodeURIComponent(q)}${unlinked ? '&unlinked=1' : ''}`);
+    const cnt = Object.fromEntries(d.counts.map((c) => [c.kind, c]));
+    const totalUnlinked = d.counts.reduce((s2, c) => s2 + (c.unlinked || 0), 0);
+    app.innerHTML = `
+      <div class="pagehead"><div class="title"><a class="crumb" href="#/records">← Records</a><h1>Honors &amp; awards</h1></div>
+        <div class="row"><button type="button" class="ghost small" id="hcsv">Download CSV</button><button type="button" class="need-edit" id="hadd">+ Add an honor</button></div></div>
+      ${can('people') && !cnt.hall_of_fame && !cnt.champion ? `<div class="note">The Hall of Fame and past champions are typed into the public website. <button type="button" class="small" id="himport">Import them here</button>
+        <span class="small">Each is linked to the member’s record when the name matches one person; the rest are marked “not linked” for you to link.</span></div>` : ''}
+      <div id="hbox"></div>
+      <div class="tabs" role="tablist">${[['', 'All'], ['hall_of_fame', 'Hall of Fame'], ['champion', 'Champions'], ['game', 'High games'], ['series', 'High series'], ['other', 'Other']]
+        .map(([k, l]) => `<button type="button" role="tab" data-k="${k}" aria-selected="${k === kind}">${l}${k && cnt[k] ? ` <span class="n">${fmtNum(cnt[k].n)}</span>` : ''}</button>`).join('')}</div>
+      <div class="toolbar"><input id="hq" type="search" value="${esc(q)}" placeholder="Search name, title or details" aria-label="Search honors">
+        ${totalUnlinked ? `<label class="check" style="margin:0;flex:none"><input type="checkbox" id="hun"${unlinked ? ' checked' : ''}> Only not linked to a member (${totalUnlinked})</label>` : ''}
+        <span class="count">${d.honors.length} shown</span></div>
+      ${d.honors.length ? `<div class="table-wrap scroll"><table><thead><tr><th>Year</th><th>Honor</th><th>Member</th><th class="hide-sm">Details</th><th class="num">Score</th><th class="need-edit"></th></tr></thead><tbody>
+        ${d.honors.map((h) => `<tr data-h="${h.id}"><td>${h.year ?? ''}</td><td><span class="tag ${h.kind === 'hall_of_fame' ? 'gold' : h.kind === 'champion' ? 'green' : ''}">${esc(HONOR_LABEL[h.kind] || h.kind)}</span> ${esc(h.title)}</td>
+          <td>${honorWho(h)}</td><td class="hide-sm small">${esc(h.detail)}${h.on_date ? ` <span class="muted">${esc(h.on_date)}</span>` : ''}</td><td class="num">${h.score ?? ''}</td>
+          <td class="need-edit"><button type="button" class="ghost small hedit">${h.bowler_id ? 'Edit' : 'Link / edit'}</button></td></tr>`).join('')}
+      </tbody></table></div>` : `<div class="card muted">${q || kind ? 'Nothing matches.' : 'No honors recorded yet. Use “Add an honor”.'}</div>`}`;
+    const go = (k = kind, qq = $('#hq').value.trim(), un = $('#hun') ? $('#hun').checked : false) => {
+      location.hash = `#/honors?kind=${k}${qq ? `&q=${encodeURIComponent(qq)}` : ''}${un ? '&unlinked=1' : ''}`;
+    };
+    $$('[data-k]').forEach((b) => b.addEventListener('click', () => go(b.dataset.k)));
+    let t; $('#hq').addEventListener('input', () => { clearTimeout(t); t = setTimeout(() => go(), 500); });
+    if (q) { const el = $('#hq'); el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+    if ($('#hun')) $('#hun').addEventListener('change', () => go());
+    $('#hcsv').addEventListener('click', () => downloadCsv('gutter-gussie-honors.csv', [['Year', 'Kind', 'Title', 'Member', 'GG#', 'Club', 'Score', 'Date', 'Details'],
+      ...d.honors.map((h) => [h.year, HONOR_LABEL[h.kind], h.title, h.bowler_id ? `${h.first_name} ${h.last_name}` : h.name, h.gg_number, h.club, h.score, h.on_date, h.detail])]));
+    const open = (h) => {
+      const f = honorForm(h);
+      $('#hbox').innerHTML = f.html;
+      f.picker.wire();
+      if (h.bowler_id) $('#hb-val').value = h.bowler_id;
+      $('#hcancel').addEventListener('click', () => { $('#hbox').innerHTML = ''; });
+      $('#hf').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try { await api(h.id ? `honors/${h.id}` : 'honors', { method: h.id ? 'PUT' : 'POST', body: f.read() }); toast('Saved'); render(); } catch (err) { toast(err.message, true); }
+      });
+      const del = $('#hdel');
+      if (del) del.addEventListener('click', async () => { if (!confirm('Remove this honor?')) return; try { await api(`honors/${h.id}`, { method: 'DELETE' }); toast('Removed'); render(); } catch (err) { toast(err.message, true); } });
+      window.scrollTo(0, 0);
+      $('#hb').focus();
+    };
+    $('#hadd').addEventListener('click', () => open({}));
+    const imp = $('#himport');
+    if (imp) imp.addEventListener('click', async () => {
+      imp.disabled = true;
+      try {
+        const r = await api('honors/import', { method: 'POST', body: {} });
+        toast(`Imported ${r.imported}: ${r.linked} linked, ${r.unlinked} to link`);
+        location.hash = r.unlinked ? '#/honors?unlinked=1' : '#/honors';
+        render();
+      } catch (err) { toast(err.message, true); imp.disabled = false; }
+    });
+    $$('.hedit').forEach((b) => b.addEventListener('click', () => open(d.honors.find((h) => String(h.id) === b.closest('tr').dataset.h))));
+  }
+
+  // bowler page → Honors tab
+  function bowlerHonorsHtml(data) {
+    const bars = data.bars;
+    const labels = { given: (b) => `<span class="tag green">Given ${b.given_year}</span>`, owed: () => '<span class="tag gold">Owed</span>',
+      due: () => '<span class="tag red">Owed (not marked given)</span>', assumed: () => '<span class="small muted">Before the portal tracked bars</span>' };
+    const others = data.honors.filter((h) => h.kind !== 'bar');
+    return `<div class="split">
+      <div class="card"><h3 style="margin-bottom:8px">Year bars <span class="muted small">${bars.count} years bowled</span></h3>
+        ${bars.list.length ? `<table><tbody>${bars.list.map((b) => `<tr data-m="${b.milestone}"><td><b>${b.milestone}-year</b></td><td class="small">${b.reached ? `Reached ${b.reached}` : b.status === 'assumed' ? 'Reached before the records' : ''}</td>
+          <td>${labels[b.status](b)}</td><td class="need-edit" style="white-space:nowrap">
+            ${b.status !== 'given' ? `<button type="button" class="ghost small bgive">Mark given…</button>` : ''}
+            ${b.status === 'assumed' ? '<button type="button" class="ghost small bowe">Never got it</button>' : ''}
+            ${b.honor_id ? `<button type="button" class="ghost small bclear" data-h="${b.honor_id}" title="Remove this record">×</button>` : ''}</td></tr>`).join('')}</tbody></table>`
+          : '<p class="small muted">No bars yet.</p>'}
+        <p class="small muted" style="margin-top:8px">${bars.next ? `Next: <b>${bars.next}-year bar</b> in ${bars.next_in} more tournament${bars.next_in === 1 ? '' : 's'}.` : ''}</p></div>
+      <div class="card"><div class="spread" style="margin-bottom:8px"><h3>Honors</h3><button type="button" class="ghost small need-edit" id="bhadd">+ Add</button></div>
+        <div id="bhbox"></div>
+        ${others.length ? `<ul class="files">${others.map((h) => `<li data-h="${h.id}"><span class="fname"><span class="tag ${h.kind === 'hall_of_fame' ? 'gold' : h.kind === 'champion' ? 'green' : ''}">${esc(HONOR_LABEL[h.kind])}</span>
+          ${esc(h.title)}${h.score != null ? ` · <b>${h.score}</b>` : ''} <span class="muted small">${h.year ?? ''}${h.detail ? ` · ${esc(h.detail)}` : ''}</span></span>
+          <button type="button" class="ghost small need-edit bhedit">Edit</button></li>`).join('')}</ul>` : '<p class="small muted">No honors recorded.</p>'}
+      </div></div>`;
+  }
+  function wireBowlerHonors(id, data) {
+    const box = $('#honorsbox');
+    if (!box) return;
+    box.querySelectorAll('.bgive').forEach((btn) => btn.addEventListener('click', async () => {
+      const m = Number(btn.closest('tr').dataset.m);
+      const y = prompt(`Year the ${m}-year bar was handed out:`, String(new Date().getFullYear()));
+      if (!y) return;
+      try { await api('bars/give', { method: 'POST', body: { year: y, items: [{ bowler_id: Number(id), milestone: m }] } }); toast('Bar marked as given'); render(); } catch (err) { toast(err.message, true); }
+    }));
+    box.querySelectorAll('.bowe').forEach((btn) => btn.addEventListener('click', async () => {
+      const m = Number(btn.closest('tr').dataset.m);
+      try { await api('bars/owe', { method: 'POST', body: { bowler_id: Number(id), milestone: m } }); toast(`${m}-year bar marked as owed`); render(); } catch (err) { toast(err.message, true); }
+    }));
+    box.querySelectorAll('.bclear').forEach((btn) => btn.addEventListener('click', async () => {
+      if (!confirm('Remove this bar record?')) return;
+      try { await api(`honors/${btn.dataset.h}`, { method: 'DELETE' }); render(); } catch (err) { toast(err.message, true); }
+    }));
+    const openForm = (h) => {
+      const f = honorForm(h, true);
+      $('#bhbox').innerHTML = f.html;
+      $('#hcancel').addEventListener('click', () => { $('#bhbox').innerHTML = ''; });
+      $('#hf').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        try { await api(h.id ? `honors/${h.id}` : 'honors', { method: h.id ? 'PUT' : 'POST', body: f.read(Number(id)) }); toast('Saved'); render(); } catch (err) { toast(err.message, true); }
+      });
+      const del = $('#hdel');
+      if (del) del.addEventListener('click', async () => { if (!confirm('Remove this honor?')) return; try { await api(`honors/${h.id}`, { method: 'DELETE' }); render(); } catch (err) { toast(err.message, true); } });
+    };
+    const add = $('#bhadd');
+    if (add) add.addEventListener('click', () => openForm({}));
+    box.querySelectorAll('.bhedit').forEach((btn) => btn.addEventListener('click', () => openForm(data.honors.find((h) => String(h.id) === btn.closest('li').dataset.h))));
+  }
+
+  // ---------- mailing lists ----------
+  async function listsPage(query) {
+    setNav('records');
+    const f = { who: query.get('who') || 'living', since: query.get('since') || '', region: query.get('region') || '', club: query.get('club') || '', need: query.get('need') || 'address' };
+    const d = await api(`lists?${new URLSearchParams(f)}`);
+    const latest = new Date().getFullYear();
+    app.innerHTML = `
+      <div class="pagehead"><div class="title"><a class="crumb" href="#/records">← Records</a><h1>Mailing lists</h1></div></div>
+      <form id="lf" class="card"><div class="grid">
+        <div class="field"><label for="lw">Who</label><select id="lw" name="who">
+          <option value="living"${f.who === 'living' ? ' selected' : ''}>Everyone living</option>
+          <option value="not_moved"${f.who === 'not_moved' ? ' selected' : ''}>Living, not marked moved or inactive</option>
+          <option value="active"${f.who === 'active' ? ' selected' : ''}>Marked active</option></select></div>
+        <div class="field"><label for="ls">Bowled the tournament</label><select id="ls" name="since"><option value="">Any time (or never)</option>
+          ${[1, 3, 5, 10].map((n) => `<option value="${latest - n}"${String(latest - n) === f.since ? ' selected' : ''}>In the last ${n} year${n === 1 ? '' : 's'} (since ${latest - n})</option>`).join('')}</select></div>
+        <div class="field"><label for="lr">Region</label><select id="lr" name="region">${regionOptions(f.region, 'All regions')}</select></div>
+        <div class="field"><label for="lc">Club</label><select id="lc" name="club">${clubOptions(f.club, 'All clubs')}</select></div>
+        <div class="field"><label for="ln">For</label><select id="ln" name="need">
+          <option value="address"${f.need === 'address' ? ' selected' : ''}>Mail (has an address)</option>
+          <option value="email"${f.need === 'email' ? ' selected' : ''}>Email (has an email)</option>
+          <option value="all"${f.need === 'all' ? ' selected' : ''}>Everyone matching</option></select></div>
+      </div></form>
+      <div class="facts"><div class="big"><span>On this list</span><b>${fmtNum(d.rows.length)}</b></div>
+        <div><span>Match the filters</span><b>${fmtNum(d.total)}</b></div><div><span>Have an address</span><b>${fmtNum(d.with_address)}</b></div><div><span>Have an email</span><b>${fmtNum(d.with_email)}</b></div></div>
+      ${d.total - d.with_address > 0 && f.need === 'address' ? `<div class="note">${fmtNum(d.total - d.with_address)} matching members have no full mailing address on file, so they aren’t on this list. <a href="#" id="showmissing">Show them</a></div>` : ''}
+      <div class="row" style="margin-bottom:10px">
+        <button type="button" id="lcsv">Download spreadsheet (CSV)</button>
+        ${f.need !== 'email' ? '<button type="button" class="ghost" id="llabels">Print mailing labels</button>' : ''}
+        ${f.need !== 'address' ? '<button type="button" class="ghost" id="lemails">Copy email addresses</button>' : ''}
+      </div>
+      <div class="table-wrap scroll"><table><thead><tr><th>Name</th><th class="hide-sm">Address</th><th class="hide-sm">Email</th><th>Club</th><th class="num">Last bowled</th></tr></thead><tbody>
+        ${d.rows.slice(0, 500).map((r) => `<tr><td><a href="#/bowler/${r.id}">${esc(r.last_name)}, ${esc(r.first_name)}</a></td>
+          <td class="hide-sm small">${esc([r.address, [r.city, r.state].filter(Boolean).join(', '), r.zip].filter(Boolean).join(' '))}</td>
+          <td class="hide-sm small">${esc(r.email)}</td><td>${esc(r.club || '')}</td><td class="num">${r.last_year ?? ''}</td></tr>`).join('')}
+      </tbody></table></div>
+      ${d.rows.length > 500 ? `<p class="small muted">Showing the first 500 here; downloads and labels include all ${fmtNum(d.rows.length)}.</p>` : ''}`;
+    $('#lf').addEventListener('change', () => { location.hash = `#/lists?${new URLSearchParams(Object.fromEntries(new FormData($('#lf'))))}`; });
+    const sm = $('#showmissing');
+    if (sm) sm.addEventListener('click', (e) => { e.preventDefault(); location.hash = `#/lists?${new URLSearchParams({ ...f, need: 'all' })}`; });
+    $('#lcsv').addEventListener('click', () => downloadCsv('gutter-gussie-mailing-list.csv', [['First name', 'Last name', 'Address', 'City', 'State', 'ZIP', 'Email', 'Phone', 'GG#', 'Club', 'Region', 'Last bowled'],
+      ...d.rows.map((r) => [r.first_name, r.last_name, r.address, r.city, r.state, r.zip, r.email, r.phone, r.gg_number, r.club, r.region, r.last_year])]));
+    const em = $('#lemails');
+    if (em) em.addEventListener('click', async () => {
+      const list = [...new Set(d.rows.map((r) => r.email).filter(Boolean))].join(', ');
+      try { await navigator.clipboard.writeText(list); toast(`${d.rows.filter((r) => r.email).length} addresses copied. Paste them into BCC.`); } catch { prompt('Copy these addresses:', list); }
+    });
+    const lb = $('#llabels');
+    if (lb) lb.addEventListener('click', () => printLabels(d.rows.filter((r) => r.address && r.city && r.zip)));
+  }
+
+  // Avery 5160 / 8160: 30 labels per US Letter sheet (3 across, 10 down), 2⅝" × 1"
+  function printLabels(rows) {
+    if (!rows.length) return toast('No one on this list has a mailing address', true);
+    const w = window.open('', '_blank');
+    if (!w) return toast('Allow pop-ups for this site to print labels', true);
+    const label = (r) => `<div class="l"><div>${esc(`${r.first_name} ${r.last_name}`.trim())}</div><div>${esc(r.address)}</div><div>${esc(`${r.city}, ${r.state} ${r.zip}`)}</div></div>`;
+    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Mailing labels (${rows.length}) · Avery 5160</title><style>
+      @page{size:letter;margin:0}
+      body{margin:0;font:11pt/1.2 Arial,sans-serif}
+      .sheet{width:8.5in;height:11in;padding:.5in .1875in 0;box-sizing:border-box;display:grid;grid-template-columns:repeat(3,2.625in);grid-auto-rows:1in;column-gap:.125in;page-break-after:always}
+      .l{padding:.12in .2in;overflow:hidden;display:flex;flex-direction:column;justify-content:center;white-space:nowrap}
+      .tip{font:13px Arial;padding:10px;background:#fff6d6;border-bottom:1px solid #e0c060}
+      @media print{.tip{display:none}}
+    </style></head><body><div class="tip">${rows.length} labels on ${Math.ceil(rows.length / 30)} sheet(s) of Avery 5160 / 8160. In the print dialog choose <b>Actual size</b> (100%) and <b>no margins/headers</b>. Print one sheet on plain paper first to check the alignment.</div>
+    ${Array.from({ length: Math.ceil(rows.length / 30) }, (_, i) => `<div class="sheet">${rows.slice(i * 30, i * 30 + 30).map(label).join('')}</div>`).join('')}
+    <script>setTimeout(()=>print(),300)<\/script></body></html>`);
+    w.document.close();
+  }
+
+  // ---------- in memoriam ----------
+  async function memoriamPage(query) {
+    setNav('records');
+    const all = await api('memoriam');
+    const region = query.get('region') || '';
+    const list = all.filter((m) => !region || m.region === region);
+    const byYear = {};
+    for (const m of list) (byYear[m.year || 'Year not recorded'] ||= []).push(m);
+    const keys = Object.keys(byYear).sort((a, b) => (Number(b) || 0) - (Number(a) || 0));
+    const yearSel = query.get('year') || '';
+    app.innerHTML = `
+      <div class="pagehead"><div class="title"><a class="crumb" href="#/records">← Records</a><h1>In memoriam</h1><span class="muted small">${fmtNum(list.length)} members</span></div>
+        <div class="row">${printBtn}<button type="button" class="ghost small" id="mcsv">Download CSV</button></div></div>
+      <div class="toolbar"><select id="mreg" aria-label="Region">${regionOptions(region, 'All regions')}</select>
+        <select id="myear" aria-label="Year"><option value="">All years</option>${keys.filter((k) => Number(k)).map((k) => `<option${k === yearSel ? ' selected' : ''}>${k}</option>`).join('')}</select>
+        <span class="small muted">The year comes from “Date of passing” on her record, or the old sheet’s note.</span></div>
+      <div class="table-wrap scroll" style="padding:4px 16px 12px">${keys.filter((k) => !yearSel || k === yearSel).map((k) => `
+        <h2 style="margin:14px 0 6px">${esc(k)} <span class="muted small">${byYear[k].length}</span></h2>
+        <div style="columns:280px;column-gap:24px">${byYear[k].map((m) => `<div style="break-inside:avoid;padding:3px 0;font-size:14px">
+          <a href="#/bowler/${m.id}"><b>${esc(m.first_name)} ${esc(m.last_name)}</b></a>${m.previous_names ? ` <span class="muted small">(${esc(m.previous_names)})</span>` : ''}
+          <div class="small muted">${esc(m.club || '')}${m.gg_number ? ` · #${esc(m.gg_number)}` : ''}${m.years_bowled ? ` · bowled ${m.years_bowled} year${m.years_bowled === 1 ? '' : 's'}` : ''}${m.original_member ? ' · Original Member' : ''}</div></div>`).join('')}</div>`).join('') || '<p class="muted">No one.</p>'}</div>`;
+    const go = () => { location.hash = `#/memoriam?region=${encodeURIComponent($('#mreg').value)}&year=${$('#myear').value}`; };
+    $('#mreg').addEventListener('change', go);
+    $('#myear').addEventListener('change', go);
+    $('#mcsv').addEventListener('click', () => downloadCsv('gutter-gussie-in-memoriam.csv', [['Year', 'First name', 'Last name', 'Previous names', 'GG#', 'Club', 'Region', 'Years bowled', 'Original Member', 'Note'],
+      ...list.map((m) => [m.year, m.first_name, m.last_name, m.previous_names, m.gg_number, m.club, m.region, m.years_bowled, m.original_member ? 'Yes' : '', m.status_note])]));
+  }
+
+  // ---------- annual report ----------
+  async function reportPage(query) {
+    setNav('records');
+    const r = await api(`report?year=${query.get('year') || ''}`);
+    const t = r.tournament, m = r.members;
+    const maxN = Math.max(1, ...t.trend.map((x) => x.n));
+    const change = t.previous != null ? t.bowled - t.previous : null;
+    const appsBy = Object.fromEntries(m.applications.map((a) => [a.status, a.n]));
+    const people = (arr, fmt) => (arr.length ? arr.map(fmt).join(', ') : '<span class="muted">None</span>');
+    app.innerHTML = `
+      <div class="pagehead"><div class="title"><a class="crumb" href="#/records">← Records</a><h1>${r.year} Annual report</h1></div>
+        <div class="row"><label for="ry" class="small" style="margin:0">Tournament year</label><select id="ry" style="width:auto">${Array.from({ length: 30 }, (_, i) => r.latest_year + 1 - i).map((y) => `<option${y === r.year ? ' selected' : ''}>${y}</option>`).join('')}</select>${printBtn}</div></div>
+      <div class="facts">
+        <div class="big"><span>Bowled the ${r.year} tournament</span><b>${fmtNum(t.bowled)}</b>${change != null ? ` <span class="tag ${change >= 0 ? 'green' : 'red'}">${change >= 0 ? '+' : ''}${change} vs ${r.year - 1}</span>` : ''}</div>
+        <div><span>First-time bowlers</span><b>${t.first_timers.length}</b></div>
+        <div><span>New members</span><b>${m.new_members.length}</b></div>
+        <div><span>Members lost</span><b>${m.lost.length}</b></div>
+        <div><span>Bars earned</span><b>${r.bars.earned.reduce((s2, b) => s2 + b.count, 0)}</b></div>
+      </div>
+      <div class="two">
+        <div class="card"><h3 style="margin-bottom:10px">Tournament turnout</h3>
+          <div style="display:flex;align-items:flex-end;gap:6px;height:140px;margin-bottom:6px">${t.trend.map((x) => `<div title="${x.year}: ${x.n}" style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%">
+            <span class="small">${x.n}</span><div style="width:100%;height:${Math.round((x.n / maxN) * 100)}px;background:${x.year === r.year ? 'var(--purple)' : 'var(--lav)'};border-radius:3px 3px 0 0"></div>
+            <span class="small muted">${String(x.year).slice(2)}</span></div>`).join('')}</div>
+          <p class="small">${t.by_region.map((x) => `${esc(x.region)}: <b>${x.n}</b>`).join(' · ')}</p></div>
+        <div class="card"><h3 style="margin-bottom:8px">Top scratch totals</h3>
+          ${t.top_totals.length ? `<table><tbody>${t.top_totals.map((x, i) => `<tr><td class="muted">${i + 1}</td><td><a href="#/bowler/${x.id}">${esc(x.first_name)} ${esc(x.last_name)}</a> <span class="small muted">${esc(x.club || '')}</span></td><td class="num"><b>${x.total}</b></td></tr>`).join('')}</tbody></table>`
+            : `<p class="small muted">No ${r.year} scores uploaded yet.</p>`}</div>
+      </div>
+      <div class="two">
+        <div class="card"><h3 style="margin-bottom:8px">Year bars earned at ${r.year}</h3>
+          ${r.bars.earned.length ? r.bars.earned.map((b) => `<p class="small"><b>${b.milestone}-year (${b.count}):</b> ${esc(b.names.join(', '))}</p>`).join('') : '<p class="small muted">None.</p>'}
+          ${r.bars.given.length ? `<p class="small muted">Recorded as handed out in ${r.year}: ${r.bars.given.map((g) => `${g.n}× ${g.milestone}-year`).join(', ')}</p>` : ''}</div>
+        <div class="card"><h3 style="margin-bottom:8px">Honors</h3>
+          ${r.honors.length ? r.honors.map((h) => `<p class="small"><span class="tag">${esc(HONOR_LABEL[h.kind])}</span> ${esc(h.title)} · ${h.bowler_id ? `<a href="#/bowler/${h.bowler_id}">${esc(h.first_name)} ${esc(h.last_name)}</a>` : esc(h.name)}${h.score != null ? ` · ${h.score}` : ''}</p>`).join('') : '<p class="small muted">None recorded.</p>'}</div>
+      </div>
+      <div class="card"><h3 style="margin-bottom:8px">Members</h3>
+        <p class="small"><b>New members qualified in ${r.year} (${m.new_members.length}):</b> ${people(m.new_members, (x) => `<a href="#/bowler/${x.id}">${esc(x.first_name)} ${esc(x.last_name)}</a>`)}</p>
+        ${m.applications.length ? `<p class="small muted">Website applications received in ${r.year}: ${['approved', 'new', 'declined'].filter((k) => appsBy[k]).map((k) => `${appsBy[k]} ${k}`).join(', ')}</p>` : ''}
+        <p class="small"><b>First-time tournament bowlers (${t.first_timers.length}):</b> ${people(t.first_timers, (x) => `<a href="#/bowler/${x.id}">${esc(x.name)}</a>`)}</p>
+        <p class="small"><b>Longest-serving bowlers at ${r.year}:</b> ${people(t.longest, (x) => `<a href="#/bowler/${x.id}">${esc(x.name)}</a> (${x.years_bowled})`)}</p>
+        <p class="small"><b>In memoriam (${m.lost.length}):</b> ${people(m.lost, (x) => `<a href="#/bowler/${x.id}">${esc(x.first_name)} ${esc(x.last_name)}</a>`)}</p>
+      </div>`;
+    $('#ry').addEventListener('change', (e) => { location.hash = `#/report?year=${e.target.value}`; });
+  }
+
   // ---------- cleanup queues ----------
   const QUEUES = {
     conflict: { title: 'Shared GG#s', unit: 'numbers', blurb: 'Two people with the same Gutter Gussie number. Decide who owns it and give the other her correct number, or merge them if they’re the same person.' },
@@ -1391,7 +1834,7 @@
 
   // ---------- 27-game average list ----------
   async function averages() {
-    setNav('averages');
+    setNav('records');
     const list = await api('averages');
     app.innerHTML = `
       <div class="pagehead">

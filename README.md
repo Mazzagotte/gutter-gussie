@@ -26,6 +26,18 @@ python3 tools/create_manager.py <username> "First Last" > first-manager.sql   # 
 npx wrangler d1 execute DB --remote --file first-manager.sql
 ```
 
+## Club records (Records menu)
+
+- **Year bars:** a bar is earned at each milestone of state tournaments bowled (set under Year bars → How bars work; default 5, 10, 15 … 50). Bars reached before the "track from" year (default 2027) are assumed handed out. The page lists:
+  - **Owed now:** reached from then on and not marked given, or marked owed on a member's record. Select bars and mark them given for a year.
+  - **Coming up:** one tournament away, recent bowlers first. Downloads as CSV.
+  - **Handed out:** bars recorded as given.
+- **Honors & awards:** Hall of Fame, champion titles, high games and series, and other honors, each linked to a member's record (her Honors & bars tab). A manager can import the Hall of Fame and past champions from the public site once. Names that don't match exactly one member are kept as "not linked", and you link them by editing. Team titles aren't imported. Logging a 200+ game raises her 200-game count.
+- **Mailing lists:** filter by living, active, bowled recently, region and club. Export as a CSV, Avery 5160/8160 mailing labels (print at actual size), or a copied email list for BCC. Deceased members are never included.
+- **In memoriam:** deceased members by year of passing (from "Date of passing" on her record, or the old sheet's note).
+- **Annual report:** a printable page per tournament year: turnout and its 12-year trend, regions, top totals, first-timers, new members, members lost, bars earned and given, honors.
+- **Clubs & regions:** each club's region (Eastern, Central or Western), used for grouping and filters. Everyone can see every member.
+
 ## Membership applications
 
 The Join form on the public site sends applications to the portal (**Applications** in the menu).
