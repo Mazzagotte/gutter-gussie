@@ -25,10 +25,11 @@ const FIELD_LABELS = {
 const STATUSES = ['', 'active', 'inactive', 'moved', 'deceased'];
 
 // ---------- roles ----------
-// view: see everything · edit: change bowlers, tournaments and scores · people: manage accounts
+// view: see everything · edit: change bowlers, tournaments, scores, applications
+// merge: combine two bowler records into one (can't be undone) · people: manage accounts
 const ROLES = {
-  manager: { label: 'Manager', can: ['view', 'edit', 'people'], about: 'Everything, including adding people, changing roles and resetting passwords.' },
-  editor: { label: 'Editor', can: ['view', 'edit'], about: 'Sees everything and can change bowlers, tournaments, scores and cleanup.' },
+  manager: { label: 'Manager', can: ['view', 'edit', 'merge', 'people'], about: 'Everything, including merging records, adding people, changing roles and resetting passwords.' },
+  editor: { label: 'Editor', can: ['view', 'edit'], about: 'Sees everything and can change bowlers, tournaments, scores, applications and cleanup, but can’t merge records.' },
   director: { label: 'Director', can: ['view'], about: 'Sees everything but can’t change anything.' },
 };
 
@@ -47,10 +48,22 @@ export default {
       if (url.pathname === '/manage' || url.pathname.startsWith('/manage/')) return await guardPortal(request, env, url);
       return env.ASSETS.fetch(request);
     } catch (err) {
-      if (err instanceof HttpError) return json({ error: err.message }, err.status, err.headers);
+      if (err instanceof HttpError) return json({ error: err.message, ...(err.extra || {}) }, err.status, err.headers);
       console.error(err);
       return json({ error: 'Something went wrong on the server.' }, 500);
     }
+  },
+  // Daily (see "triggers" in wrangler.jsonc): clear applications that were started but never sent,
+  // expired sign-in sessions and old sign-in failures.
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil((async () => {
+      const removed = await cleanupAbandoned(env);
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM portal_sessions WHERE expires_at < ?').bind(Date.now()),
+        env.DB.prepare('DELETE FROM portal_login_attempts WHERE window_start < ? AND locked_until < ?').bind(Date.now() - 86400e3, Date.now()),
+      ]);
+      console.log(`cleanup: ${removed} unfinished application(s) removed`);
+    })());
   },
 };
 
@@ -215,6 +228,8 @@ async function guardPortal(request, env, url) {
 function needed(method, a) {
   if (method === 'GET' || a === 'match') return 'view';
   if (a === 'people') return 'people';
+  if (a === 'merge') return 'merge';
+  if (a === 'applications' && method === 'DELETE') return 'people'; // deleting an application (and its files): managers
   return 'edit';
 }
 
@@ -237,6 +252,15 @@ async function route(request, env, url) {
   if (a === 'login' && method === 'POST') return login(request, db);
   if (a === 'logout' && method === 'POST') return logout(request, db);
 
+  // the public Join form (no sign-in)
+  if (a === 'join') {
+    if (b === 'config' && method === 'GET') return json({ turnstile_site_key: env.TURNSTILE_SITE_KEY || '', uploads: !!env.PROOFS });
+    if (!b && method === 'POST') return createApplication(request, env);
+    if (b && c === 'files' && method === 'PUT') return uploadApplicationFile(request, env, toId(b));
+    if (b && c === 'complete' && method === 'POST') return completeApplication(request, env, toId(b));
+    throw new HttpError(404, 'Not found.');
+  }
+
   const user = await currentUser(request, db);
   if (!user) throw new HttpError(401, 'Please sign in.');
   const perms = ROLES[user.role]?.can || [];
@@ -257,6 +281,22 @@ async function route(request, env, url) {
     if (b && c === 'password' && method === 'POST') return json(await resetPassword(db, ctx, toId(b), await body(request)));
   }
   if (a === 'activity' && method === 'GET') return json(await listActivity(db, url.searchParams));
+
+  if (a === 'applications') {
+    if (!b && method === 'GET') return json(await listApplications(db, url.searchParams));
+    if (b === 'files' && c && method === 'GET') return applicationFile(env, toId(c), url.searchParams.get('download') === '1');
+    const id = toId(b);
+    if (!c && method === 'GET') return json(await getApplication(db, id));
+    if (!c && method === 'PUT') return json(await updateApplication(db, ctx, id, await body(request)));
+    if (c === 'approve' && method === 'POST') return json(await approveApplication(db, ctx, id, await body(request)));
+    if (!c && method === 'DELETE') {
+      const app = await db.prepare('SELECT ref, full_name FROM applications WHERE id = ?').bind(id).first();
+      if (!app) throw new HttpError(404, 'Application not found.');
+      await deleteApplicationData(env, id);
+      await log(db, ctx, 'application.delete', 'application', id, `Deleted application ${app.ref} from ${app.full_name}, with its proof files`);
+      return json({ ok: true });
+    }
+  }
 
   if (a === 'summary' && method === 'GET') return json(await summary(db));
   if (a === 'clubs' && !b && method === 'GET') return json(await clubs(db));
@@ -508,6 +548,7 @@ async function summary(db) {
     db.prepare("SELECT count(*) AS n FROM bowlers WHERE review_note <> ''"),
     db.prepare('SELECT count(*) AS n FROM unmatched_results'),
     db.prepare('SELECT max(year) AS y FROM bowler_years'),
+    db.prepare("SELECT count(*) AS n FROM applications WHERE status = 'new'"),
   ]);
   const latest = r[4].results[0].y;
   const bowledLatest = latest
@@ -516,6 +557,7 @@ async function summary(db) {
   return {
     bowlers: r[0].results[0].n, gg_conflicts: r[1].results[0].n, needs_review: r[2].results[0].n,
     unmatched_results: r[3].results[0].n, latest_year: latest, bowled_latest_year: bowledLatest,
+    new_applications: r[5].results[0].n,
   };
 }
 
@@ -1158,4 +1200,308 @@ async function unmatchedToNewBowler(db, id, data, ctx) {
   const created = await saveBowler(db, null, fields, ctx);
   await resolveUnmatched(db, id, { bowler_id: created.bowler.id }, ctx);
   return { bowler_id: created.bowler.id };
+}
+
+// ---------- membership applications ----------
+// Public (no sign-in): the website's Join form creates an application, uploads proof files one at a time
+// with a one-time token, then marks it complete. Every check the form makes in the browser is made again here.
+// Portal (signed in): list, review proof, mark proof/fee, approve (creates or links the bowler record) or decline.
+
+const APP_MAX_FILES = 5;
+const APP_MAX_FILE_BYTES = 25 * 1024 * 1024;
+const APP_MIN_FILL_MS = 10000;      // people take longer than this to fill in three steps
+const APP_PER_IP_HOUR = 5;
+const APP_PER_IP_DAY = 15;
+const APP_FILE_EXT = /\.(pdf|docx?|png|jpe?g|webp|heic|xlsx?|csv)$/i;
+const APP_TEXT = ['fullName', 'street', 'addressLine2', 'city', 'state', 'association', 'eventName', 'director'];
+const APP_LINK = /(https?:\/\/|www\.|\.(com|net|org|ru|xyz|info|top)\b|<\s*\/?[a-z]|\[url)/i;
+const APP_FIELDS = [ // name, form step, max length, required
+  ['fullName', 0, 150, true], ['email', 0, 254, true], ['phone', 0, 40, true], ['street', 0, 200, true],
+  ['addressLine2', 0, 150, false], ['city', 0, 100, true], ['state', 0, 60, true], ['zip', 0, 10, true],
+  ['association', 0, 200, true], ['eventName', 1, 200, true], ['director', 1, 150, true], ['scoreDate', 1, 10, true],
+  ['scoreType', 1, 10, true],
+];
+const REF_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // no 0/O/1/I
+const makeRef = () => 'GG-' + [...crypto.getRandomValues(new Uint8Array(6))].map((b) => REF_ALPHABET[b % REF_ALPHABET.length]).join('');
+const fieldError = (field, step, message) => Object.assign(new HttpError(400, message), { extra: { field, step } });
+const todayDenver = (at = Date.now()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Denver', year: 'numeric', month: '2-digit', day: '2-digit' }).format(at);
+const dayNumber = (d) => { const [y, m, dd] = d.split('-').map(Number); return Date.UTC(y, m - 1, dd) / 86400e3; };
+const clip = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+
+function validateApplication(b) {
+  const d = {};
+  for (const [name, step, max, required] of APP_FIELDS) {
+    const v = typeof b[name] === 'string' ? b[name].trim() : '';
+    if (v.length > max) throw fieldError(name, step, 'That’s too long.');
+    if (required && !v) throw fieldError(name, step, 'Please complete this field.');
+    if (APP_TEXT.includes(name) && APP_LINK.test(v)) throw fieldError(name, step, 'Links and code aren’t allowed here.');
+    d[name] = v;
+  }
+  if (!/^[\p{L}][\p{L} .,'’-]*$/u.test(d.fullName)) throw fieldError('fullName', 0, 'Enter your name using letters only.');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(d.email)) throw fieldError('email', 0, 'Enter a valid email address.');
+  const digits = d.phone.replace(/\D/g, '');
+  if (!/^1?\d{10}$/.test(digits)) throw fieldError('phone', 0, 'Enter a 10-digit phone number.');
+  const ten = digits.length === 11 ? digits.slice(1) : digits;
+  d.phone = `(${ten.slice(0, 3)}) ${ten.slice(3, 6)}-${ten.slice(6)}`;
+  if (!/^[0-9]{5}(-[0-9]{4})?$/.test(d.zip)) throw fieldError('zip', 0, 'Enter a 5-digit ZIP code or ZIP+4.');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d.scoreDate)) throw fieldError('scoreDate', 1, 'Choose the date of your score.');
+  const age = dayNumber(todayDenver()) - dayNumber(d.scoreDate);
+  if (age < -1 || age > 366) throw fieldError('scoreDate', 1, 'Choose a date within the past 365 days, not a future date.');
+  if (!['game', 'series'].includes(d.scoreType)) throw fieldError('scoreType', 1, 'Choose a score type.');
+  const score = Number(b.score);
+  const [min, max] = d.scoreType === 'game' ? [225, 300] : [550, 900];
+  if (!Number.isInteger(score) || score < min || score > max) throw fieldError('score', 1, `Enter a score from ${min} to ${max}.`);
+  d.score = score;
+  d.proofMethod = b.proofMethod === 'mail' ? 'mail' : 'upload';
+  const n = Number(b.fileCount);
+  if (d.proofMethod === 'upload' && (!Number.isInteger(n) || n < 1 || n > APP_MAX_FILES)) throw fieldError('score-proof', 2, 'Choose at least one proof file, or select Mail proof.');
+  d.fileCount = d.proofMethod === 'upload' ? n : 0;
+  if (b.acknowledged !== true) throw fieldError('acknowledged', 2, 'Please acknowledge the fee and proof requirement.');
+  return d;
+}
+
+async function verifyTurnstile(env, token, ip) {
+  if (!env.TURNSTILE_SECRET) return true; // human check not switched on
+  if (!token || typeof token !== 'string' || token.length > 2048) return false;
+  const form = new FormData();
+  form.append('secret', env.TURNSTILE_SECRET);
+  form.append('response', token);
+  if (ip) form.append('remoteip', ip);
+  const res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', { method: 'POST', body: form });
+  const out = res.ok ? await res.json().catch(() => ({})) : {};
+  return out.success === true;
+}
+
+async function createApplication(request, env) {
+  const db = env.DB;
+  const b = await body(request);
+  if (clip(b.website, 200)) throw new HttpError(400, 'Something went wrong. Please try again.'); // hidden bot trap
+  if (!(Number(b.elapsedMs) >= APP_MIN_FILL_MS)) throw fieldError('acknowledged', 2, 'Please take a moment to look over your application, then send it again.');
+  const d = validateApplication(b);
+  const ip = request.headers.get('cf-connecting-ip') || '';
+  const ipHash = ip ? (await sha256('gg-ip:' + ip)).slice(0, 32) : '';
+  if (ipHash) {
+    const now = Date.now();
+    const row = await db.prepare('SELECT SUM(created_at > ?) AS hour, COUNT(*) AS day FROM applications WHERE ip_hash = ? AND created_at > ?')
+      .bind(now - 3600e3, ipHash, now - 86400e3).first();
+    if ((row?.hour || 0) >= APP_PER_IP_HOUR || (row?.day || 0) >= APP_PER_IP_DAY) {
+      throw new HttpError(429, 'Too many applications from this connection. Please try again later or email the club.');
+    }
+  }
+  if (!(await verifyTurnstile(env, b.turnstileToken, ip))) throw fieldError('turnstile', 2, 'The human check didn’t go through. Please try it again.');
+  const token = b64url(crypto.getRandomValues(new Uint8Array(32)));
+  let ref = makeRef();
+  for (let i = 0; i < 3 && (await db.prepare('SELECT 1 FROM applications WHERE ref = ?').bind(ref).first()); i++) ref = makeRef();
+  const row = await db.prepare(
+    `INSERT INTO applications (ref, status, full_name, email, phone, street, address_line2, city, state, zip, association, event_name,
+       director, score_date, score_type, score, proof_method, file_count, upload_token, ip_hash, created_at)
+     VALUES (?, 'uploading', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
+  ).bind(ref, d.fullName, d.email.toLowerCase(), d.phone, d.street, d.addressLine2, d.city, d.state, d.zip, d.association, d.eventName,
+    d.director, d.scoreDate, d.scoreType, d.score, d.proofMethod, d.fileCount, await sha256(token), ipHash, Date.now()).first();
+  return json({ id: row.id, ref, uploadToken: token }, 201);
+}
+
+async function pendingApplication(request, db, id) {
+  const token = request.headers.get('x-upload-token') || '';
+  const app = await db.prepare('SELECT * FROM applications WHERE id = ?').bind(id).first();
+  const gone = new HttpError(404, 'This application can’t take files anymore. Please start again.');
+  if (!app || app.status !== 'uploading' || !app.upload_token || !token) throw gone;
+  if ((await sha256(token)) !== app.upload_token) throw gone;
+  if (Date.now() - app.created_at > 6 * 3600e3) throw new HttpError(410, 'This application expired. Please start again.');
+  return app;
+}
+
+async function uploadApplicationFile(request, env, id) {
+  if (!env.PROOFS) throw new HttpError(503, 'File uploads aren’t set up yet. Choose “Mail proof” instead.');
+  const app = await pendingApplication(request, env.DB, id);
+  if (app.proof_method !== 'upload') throw new HttpError(400, 'This application is set to mail proof.');
+  let name = '';
+  try { name = decodeURIComponent(request.headers.get('x-file-name') || ''); } catch { /* bad encoding */ }
+  name = name.replace(/[\u0000-\u001f\\/]/g, '_').trim().slice(-120);
+  if (!name || !APP_FILE_EXT.test(name)) throw new HttpError(400, 'Choose a PDF, document, image or spreadsheet.');
+  const size = Number(request.headers.get('content-length') || 0);
+  if (!size || !request.body) throw new HttpError(411, `“${name}” is empty.`);
+  if (size > APP_MAX_FILE_BYTES) throw new HttpError(413, `“${name}” is larger than 25 MB.`);
+  const { n } = await env.DB.prepare('SELECT COUNT(*) AS n FROM application_files WHERE application_id = ?').bind(id).first();
+  if (n >= Math.min(app.file_count, APP_MAX_FILES)) throw new HttpError(400, `You can attach up to ${app.file_count} file${app.file_count === 1 ? '' : 's'}.`);
+  const type = (request.headers.get('content-type') || 'application/octet-stream').split(';')[0].slice(0, 100);
+  const key = `${app.ref}/${crypto.randomUUID()}-${name.replace(/[^\w.\- ]+/g, '_')}`;
+  const obj = await env.PROOFS.put(key, request.body, { httpMetadata: { contentType: type }, customMetadata: { name, application: app.ref } });
+  if (!obj) throw new HttpError(500, `“${name}” didn’t upload.`);
+  await env.DB.prepare('INSERT INTO application_files (application_id, key, name, type, size, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .bind(id, key, name, type, obj.size ?? size, Date.now()).run();
+  return json({ ok: true }, 201);
+}
+
+async function completeApplication(request, env, id) {
+  const app = await pendingApplication(request, env.DB, id);
+  const { n } = await env.DB.prepare('SELECT COUNT(*) AS n FROM application_files WHERE application_id = ?').bind(id).first();
+  if (app.proof_method === 'upload' && n < 1) throw new HttpError(400, 'Your proof files didn’t arrive. Please send again.');
+  await env.DB.prepare("UPDATE applications SET status = 'new', upload_token = NULL, submitted_at = ? WHERE id = ?").bind(Date.now(), id).run();
+  await log(env.DB, { user: null, name: app.full_name + ' (applicant)' }, 'application.received', 'application', id,
+    `Application ${app.ref} received from ${app.full_name}: ${app.score} ${app.score_type}, ${app.proof_method === 'mail' ? 'proof by mail' : `${n} proof file${n === 1 ? '' : 's'}`}`);
+  return json({ ok: true, ref: app.ref });
+}
+
+async function deleteApplicationData(env, id) {
+  const { results } = await env.DB.prepare('SELECT key FROM application_files WHERE application_id = ?').bind(id).all();
+  if (results.length && env.PROOFS) await env.PROOFS.delete(results.map((r) => r.key));
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM application_files WHERE application_id = ?').bind(id),
+    env.DB.prepare('DELETE FROM applications WHERE id = ?').bind(id),
+  ]);
+}
+
+// Daily: remove applications that were started but never finished (and their files).
+async function cleanupAbandoned(env) {
+  const { results } = await env.DB.prepare("SELECT id FROM applications WHERE status = 'uploading' AND created_at < ? LIMIT 200")
+    .bind(Date.now() - 2 * 86400e3).all();
+  for (const { id } of results) await deleteApplicationData(env, id);
+  return results.length;
+}
+
+// --- portal side ---
+
+async function listApplications(db, params) {
+  const status = params.get('status') || 'new';
+  const where = ["a.status <> 'uploading'"];
+  const binds = [];
+  if (['new', 'approved', 'declined'].includes(status)) { where.push('a.status = ?'); binds.push(status); }
+  const q = clip(params.get('q'), 100).toLowerCase().replace(/[%_]/g, '');
+  if (q) {
+    where.push('(lower(a.full_name) LIKE ? OR lower(a.email) LIKE ? OR lower(a.ref) LIKE ? OR lower(a.city) LIKE ? OR lower(a.association) LIKE ?)');
+    binds.push(...Array(5).fill(`%${q}%`));
+  }
+  const [list, counts] = await db.batch([
+    db.prepare(
+      `SELECT a.id, a.ref, a.status, a.full_name, a.email, a.phone, a.street, a.address_line2, a.city, a.state, a.zip, a.association,
+              a.event_name, a.director, a.score_date, a.score_type, a.score, a.proof_method, a.proof_ok, a.fee_paid, a.bowler_id,
+              a.submitted_at, a.decided_by, a.decided_at, b.gg_number,
+              (SELECT count(*) FROM application_files f WHERE f.application_id = a.id) AS files
+       FROM applications a LEFT JOIN bowlers b ON b.id = a.bowler_id
+       WHERE ${where.join(' AND ')} ORDER BY a.submitted_at ${status === 'new' ? 'ASC' : 'DESC'} LIMIT 500`
+    ).bind(...binds),
+    db.prepare("SELECT status, count(*) AS n FROM applications WHERE status <> 'uploading' GROUP BY status"),
+  ]);
+  const c = { new: 0, approved: 0, declined: 0 };
+  for (const r of counts.results) c[r.status] = r.n;
+  c.all = c.new + c.approved + c.declined;
+  return { applications: list.results, counts: c };
+}
+
+async function getApplication(db, id) {
+  const app = await db.prepare("SELECT * FROM applications WHERE id = ? AND status <> 'uploading'").bind(id).first();
+  if (!app) throw new HttpError(404, 'Application not found.');
+  delete app.upload_token;
+  delete app.ip_hash;
+  const words = app.full_name.trim().split(/\s+/);
+  const first = norm(words[0] || ''), last = norm(words[words.length - 1] || '');
+  const [files, hist, maybe, bowler] = await db.batch([
+    db.prepare('SELECT id, name, type, size, created_at FROM application_files WHERE application_id = ? ORDER BY id').bind(id),
+    db.prepare("SELECT * FROM activity WHERE target_type = 'application' AND target_id = ? ORDER BY id DESC").bind(id),
+    // possible existing records: returning members, or someone already entered by hand
+    db.prepare(
+      `SELECT b.id, b.gg_number, b.first_name, b.last_name, b.previous_names, b.city, b.email, b.status, b.qualified_date, c.name AS club
+       FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id
+       WHERE (lower(b.last_name) = ? OR lower(b.previous_names) LIKE ?) OR (b.email <> '' AND lower(b.email) = ?)
+       ORDER BY b.last_name LIMIT 40`
+    ).bind(last, `%${last}%`, app.email.toLowerCase()),
+    app.bowler_id ? db.prepare('SELECT b.id, b.gg_number, b.first_name, b.last_name, c.name AS club FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id WHERE b.id = ?').bind(app.bowler_id)
+      : db.prepare('SELECT NULL'),
+  ]);
+  const matches = maybe.results
+    .filter((b) => (app.email && b.email && b.email.toLowerCase() === app.email.toLowerCase()) || firstForms(b.first_name).has(first) || norm(b.first_name).startsWith(first))
+    .slice(0, 8);
+  return {
+    application: app, files: files.results, history: hist.results, matches,
+    bowler: app.bowler_id ? bowler.results[0] || null : null,
+    next_gg: (await nextFreeGg(db)).gg_number,
+  };
+}
+
+async function updateApplication(db, ctx, id, data) {
+  const app = await db.prepare("SELECT * FROM applications WHERE id = ? AND status <> 'uploading'").bind(id).first();
+  if (!app) throw new HttpError(404, 'Application not found.');
+  const sets = [], binds = [], notes = [];
+  for (const [k, on, off] of [['proof_ok', 'proof checked', 'proof unchecked'], ['fee_paid', '$20 fee received', 'fee unmarked']]) {
+    if (k in data) { const v = data[k] ? 1 : 0; if (v !== app[k]) { sets.push(`${k} = ?`); binds.push(v); notes.push(v ? on : off); } }
+  }
+  if ('notes' in data) { const v = clip(data.notes, 4000); if (v !== app.notes) { sets.push('notes = ?'); binds.push(v); notes.push('notes'); } }
+  if ('status' in data && data.status !== app.status) {
+    if (!['new', 'declined'].includes(data.status)) throw new HttpError(400, 'Use Approve to approve an application.');
+    if (app.status === 'approved') throw new HttpError(409, 'This application is already approved and has a bowler record.');
+    sets.push('status = ?', 'decided_by = ?', 'decided_at = ?');
+    binds.push(data.status, data.status === 'declined' ? ctx.name : '', data.status === 'declined' ? new Date().toISOString() : null);
+    notes.push(data.status === 'declined' ? 'declined' : 'moved back to New');
+  }
+  if (sets.length) {
+    await db.prepare(`UPDATE applications SET ${sets.join(', ')} WHERE id = ?`).bind(...binds, id).run();
+    await log(db, ctx, 'application.update', 'application', id, `${app.ref} ${app.full_name}: ${notes.join(', ')}`);
+  }
+  return getApplication(db, id);
+}
+
+// Approve: make the bowler record (or attach to an existing one) and mark the application approved.
+async function approveApplication(db, ctx, id, data) {
+  const app = await db.prepare("SELECT * FROM applications WHERE id = ? AND status <> 'uploading'").bind(id).first();
+  if (!app) throw new HttpError(404, 'Application not found.');
+  if (app.status === 'approved') throw new HttpError(409, 'Already approved.');
+  const joinNote = `Joined through website application ${app.ref}: ${app.score} scratch ${app.score_type} on ${app.score_date} (${app.event_name}).`;
+  let bowlerId;
+  if (data.bowler_id) {
+    bowlerId = toId(data.bowler_id);
+    const b = await db.prepare('SELECT * FROM bowlers WHERE id = ?').bind(bowlerId).first();
+    if (!b) throw new HttpError(404, 'Bowler not found.');
+    // fill in anything the record is missing from the application; never overwrite what's there
+    const fill = { address: [app.street, app.address_line2].filter(Boolean).join(', '), city: app.city, state: app.state, zip: app.zip, phone: app.phone, email: app.email };
+    const upd = { status: 'active' };
+    for (const [k, v] of Object.entries(fill)) if (!String(b[k] || '').trim() && v) upd[k] = v;
+    upd.notes = [b.notes, joinNote].filter((x) => String(x || '').trim()).join('; ');
+    await saveBowler(db, bowlerId, upd, ctx);
+  } else {
+    const gg = intOrNull(data.gg_number);
+    if (gg != null) {
+      const taken = await db.prepare('SELECT first_name, last_name FROM bowlers WHERE gg_number = ?').bind(gg).first();
+      if (taken) throw new HttpError(409, `GG# ${gg} already belongs to ${taken.first_name} ${taken.last_name}.`);
+    }
+    const words = app.full_name.trim().split(/\s+/);
+    const created = await saveBowler(db, null, {
+      first_name: clip(data.first_name, 80) || words.slice(0, -1).join(' ') || words[0],
+      last_name: clip(data.last_name, 80) || (words.length > 1 ? words[words.length - 1] : ''),
+      gg_number: gg, club_id: intOrNull(data.club_id),
+      address: [app.street, app.address_line2].filter(Boolean).join(', '), city: app.city, state: app.state, zip: app.zip,
+      phone: app.phone, email: app.email,
+      qualified_date: /^\d{4}(-\d{2}-\d{2})?$/.test(clip(data.qualified_date, 10)) ? clip(data.qualified_date, 10) : app.score_date,
+      qualifying_score: app.score, status: 'active', notes: joinNote,
+    }, ctx);
+    bowlerId = created.bowler.id;
+  }
+  await db.prepare("UPDATE applications SET status = 'approved', bowler_id = ?, decided_by = ?, decided_at = ? WHERE id = ?")
+    .bind(bowlerId, ctx.name, new Date().toISOString(), id).run();
+  const b = await db.prepare('SELECT first_name, last_name, gg_number FROM bowlers WHERE id = ?').bind(bowlerId).first();
+  await log(db, ctx, 'application.approve', 'application', id,
+    `Approved ${app.ref} ${app.full_name} → ${data.bowler_id ? 'existing record' : 'new record'} ${b.first_name} ${b.last_name}${b.gg_number ? ` #${b.gg_number}` : ''}`);
+  return getApplication(db, id);
+}
+
+async function applicationFile(env, fileId, download) {
+  const f = await env.DB.prepare(
+    "SELECT f.* FROM application_files f JOIN applications a ON a.id = f.application_id WHERE f.id = ? AND a.status <> 'uploading'"
+  ).bind(fileId).first();
+  if (!f) throw new HttpError(404, 'File not found.');
+  const obj = env.PROOFS ? await env.PROOFS.get(f.key) : null;
+  if (!obj) throw new HttpError(404, 'That file is missing from storage.');
+  const viewable = /^(application\/pdf|image\/(png|jpeg|webp|gif))$/.test(f.type);
+  const disposition = download || !viewable ? 'attachment' : 'inline';
+  return new Response(obj.body, {
+    headers: {
+      'content-type': viewable ? f.type : 'application/octet-stream',
+      'content-disposition': `${disposition}; filename="${f.name.replace(/[^\x20-\x7e]|["\\]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(f.name)}`,
+      'content-length': String(obj.size),
+      'cache-control': 'private, no-store',
+      'x-content-type-options': 'nosniff',
+      // uploaded files are never trusted as active content (Chrome won't show a sandboxed PDF, so PDFs skip it)
+      ...(f.type === 'application/pdf' && disposition === 'inline' ? {} : { 'content-security-policy': "sandbox; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'" }),
+    },
+  });
 }

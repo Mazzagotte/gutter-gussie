@@ -4,7 +4,6 @@ Mockup of the club website, plus the **Director Portal** at **/manage** (sign in
 
 The public pages are static files. A small Worker handles `/api/*` and guards `/manage/*`. Club records (bowlers, years bowled, tournament scores, 27-game averages) are stored in the `gutter-gussie` D1 database.
 
-The older membership-application backend is on the `membership-backend` branch for later.
 
 ## Director Portal sign-in
 
@@ -12,8 +11,8 @@ It works like the Ada County USBC portal:
 
 - **Accounts:** a manager adds each person under **People & access** with a username and a temporary password. The person must choose their own password (at least 12 characters) the first time they sign in.
 - **Roles:**
-  - **Manager:** everything, including adding people, changing roles and resetting passwords.
-  - **Editor:** can change bowlers, tournaments, scores and cleanup.
+  - **Manager:** everything, including merging records, deleting applications, adding people, changing roles and resetting passwords.
+  - **Editor:** can change bowlers, tournaments, scores, applications and cleanup. Can't merge records.
   - **Director:** sees everything but can't change anything.
 - **Sessions:** last 12 hours, or 30 days with "Keep me signed in". The browser keeps an HttpOnly cookie, and only a hash of it is stored. Changing someone's role, turning their sign-in off, or resetting their password signs them out everywhere.
 - **Lockout:** 5 wrong passwords for one username, or 20 from one address, locks sign-in for 15 minutes.
@@ -26,6 +25,21 @@ It works like the Ada County USBC portal:
 python3 tools/create_manager.py <username> "First Last" > first-manager.sql   # prints the temporary password
 npx wrangler d1 execute DB --remote --file first-manager.sql
 ```
+
+## Membership applications
+
+The Join form on the public site sends applications to the portal (**Applications** in the menu).
+
+1. **The applicant sends the form.** It goes in three steps: create the application, upload each proof file, then mark it complete. Proof files go to the private R2 bucket `gutter-gussie-proofs`, and only signed-in portal users can open them.
+2. **The server checks everything the form checks**, plus a hidden bot field, a minimum fill time, and a limit of 5 applications per connection per hour (15 per day).
+3. **Optional human check:** set `TURNSTILE_SITE_KEY` (text) and `TURNSTILE_SECRET` (secret) in the Worker's dashboard settings to turn on Cloudflare Turnstile. The form shows the check automatically.
+4. **In the portal, a director:**
+   - opens the proof files
+   - ticks **Proof checked** and **$20 fee received**
+   - clicks **Approve**, which makes a new bowler record (the next unused GG#, club, address, phone, email and qualifying score come from the application) or adds the application to an existing record for a returning member
+
+   Declined applications can be moved back to New. Only managers can delete an application, which also deletes its files.
+5. **Daily cleanup:** a scheduled job (10:15 UTC) removes applications that were started but never finished, along with expired sign-in sessions.
 
 ## Files
 

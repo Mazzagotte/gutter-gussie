@@ -208,3 +208,18 @@ body:not(.can-people) .need-people{display:none!important}
   .usermenu{position:absolute;right:12px;top:8px}
   .feed li{grid-template-columns:1fr;gap:2px}
 }
+
+/* ---------- applications ---------- */
+.nav-n{display:inline-block;min-width:18px;padding:0 5px;margin-left:3px;border-radius:999px;background:var(--red);color:#fff;font-size:11px;line-height:17px;text-align:center}
+.top nav a.on .nav-n{background:#fff;color:var(--purple)}
+.files{list-style:none;margin:0;padding:0}
+.files li{display:flex;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid var(--border);font-size:14px}
+.files li:last-child{border-bottom:0}
+.files .fname{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.checks{display:flex;gap:18px;flex-wrap:wrap;margin:10px 0 4px}
+.checks .check{margin:0;align-self:auto}
+.choice{display:flex;gap:10px;align-items:flex-start;padding:8px 10px;border:1px solid var(--border);border-radius:6px;margin-bottom:6px;cursor:pointer;font-size:14px;color:var(--ink)}
+.choice:hover{border-color:var(--purple)}
+.choice input{width:auto;min-height:0;margin-top:3px}
+.choice.on{border-color:var(--purple);background:var(--lav-light)}
+.person dl.wide-dl{grid-template-columns:130px 1fr}

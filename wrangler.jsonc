@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  // Idaho Gutter Gussie Club site. public/ is served as-is; the Worker only handles /api/* (club records).
+  // Idaho Gutter Gussie Club site. public/ is served as-is; the Worker handles /api/* and guards the Director Portal (/manage).
   "name": "gutter-gussie",
   "main": "src/index.js",
   "compatibility_date": "2026-10-01",
@@ -16,5 +16,11 @@
   "d1_databases": [
     { "binding": "DB", "database_name": "gutter-gussie", "database_id": "407ca3cc-833e-44ac-a4f7-e4a8807f9e37", "migrations_dir": "migrations" }
   ],
+  // Private bucket for membership-application proof files. Never public; the portal downloads through the Worker.
+  "r2_buckets": [{ "binding": "PROOFS", "bucket_name": "gutter-gussie-proofs" }],
+  // Daily clean-up of applications started but never sent (10:15 UTC = 3:15 AM Mountain standard time).
+  "triggers": { "crons": ["15 10 * * *"] },
+  // Keep variables set in the dashboard (e.g. TURNSTILE_SITE_KEY / TURNSTILE_SECRET) when GitHub deploys run.
+  "keep_vars": true,
   "observability": { "enabled": true }
 }

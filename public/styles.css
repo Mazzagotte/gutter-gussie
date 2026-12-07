@@ -146,3 +146,10 @@ input,select,textarea,button{font-family:var(--font-body)}
 .champ-hosts-section>.wrap>div>p{font-size:20px;color:var(--color-muted);margin:0 0 22px}
 .champ-hosts-section h2{margin:15px 0 12px}
 .champ-records .champ-panel>div>p{font-size:20px;color:var(--color-muted);margin:0 0 22px}
+/* Sending the membership application */
+.send-application{margin-top:18px;cursor:pointer}
+.send-application:disabled{opacity:.6;cursor:default;transform:none}
+.send-status{font:600 17px/1.5 var(--font-body);color:var(--color-ink)!important}
+.send-status.err{color:#a3263b!important}
+.turnstile-slot{margin:0 0 18px}
+#application-received .ref{font:400 30px var(--font-display);color:var(--color-purple);letter-spacing:1px}

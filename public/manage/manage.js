@@ -169,6 +169,8 @@
       else if (view === 'tournament') await tournament(Number(arg));
       else if (view === 'averages') await averages();
       else if (view === 'account') await account(query);
+      else if (view === 'applications') await applications(query);
+      else if (view === 'application') await application(Number(arg));
       else if (view === 'people') await people(arg);
       else app.innerHTML = '<p>Page not found. <a href="#/">Back to overview</a></p>';
     } catch (err) {
@@ -176,6 +178,7 @@
     }
     if (path !== lastPath) window.scrollTo(0, 0);
     lastPath = path;
+    refreshAppCount();
     lockForViewers();
     fitBoxes();
     // move focus to the page for screen readers, but never steal it from a box someone is typing in
@@ -192,6 +195,7 @@
       <div class="pagehead"><div class="title"><h1>Overview</h1></div></div>
       <div class="cards">
         <a class="stat" href="#/bowlers"><b>${fmtNum(s.bowlers)}</b>Bowlers on record</a>
+        <a class="stat ${s.new_applications ? 'warn' : ''}" href="#/applications"><b>${fmtNum(s.new_applications)}</b>New membership application${s.new_applications === 1 ? '' : 's'}</a>
         ${s.latest_year ? `<a class="stat" href="#/tournament/${s.latest_year}"><b>${fmtNum(s.bowled_latest_year)}</b>Bowled in ${s.latest_year}</a>` : ''}
         <a class="stat ${s.gg_conflicts ? 'warn' : ''}" href="#/cleanup/conflict"><b>${fmtNum(s.gg_conflicts)}</b>Share a GG# with someone else</a>
         <a class="stat ${s.needs_review ? 'warn' : ''}" href="#/cleanup/review"><b>${fmtNum(s.needs_review)}</b>Records to check</a>
@@ -375,7 +379,7 @@
       { key: 'profile', label: 'Profile' },
       { key: 'bowling', label: 'Years &amp; average', n: yearsBowled || '' },
       ...(isNew ? [] : [{ key: 'scores', label: 'Scores', n: data.results.length || '' }, { key: 'history', label: 'History' }]),
-      ...(isNew || !can('edit') ? [] : [{ key: 'merge', label: 'Merge' }]),
+      ...(isNew || !can('merge') ? [] : [{ key: 'merge', label: 'Merge' }]),
     ];
 
     app.innerHTML = `
@@ -449,7 +453,7 @@
           ${data.results.map((r) => `<tr><td><a href="#/tournament/${r.year}">${r.year}</a></td><td class="num">${r.event1 ?? ''}</td><td class="num">${r.event2 ?? ''}</td><td class="num">${r.event3 ?? ''}</td><td class="num"><b>${r.total ?? ''}</b></td><td>${esc(r.placing)}</td><td>${esc(r.award)}</td></tr>`).join('')}
           </tbody></table></div>` : '<div class="card muted">No scores on record yet. Scores come in from a tournament year’s standings.</div>')}
       ${isNew ? '' : panel('bowler', 'history', '<div id="hist"><p class="muted small">Loading…</p></div>')}
-      ${isNew || !can('edit') ? '' : panel('bowler', 'merge', `<div class="card">
+      ${isNew || !can('merge') ? '' : panel('bowler', 'merge', `<div class="card">
           <h3>Same person as another record?</h3>
           <p class="muted small" style="margin-top:4px">Find the other record and merge it into this one. Years and scores are combined, blank fields here are filled from the other record, and the other record is removed.</p>
           <input id="mergefind" placeholder="Search name or GG#" style="max-width:320px">
@@ -631,7 +635,8 @@
       ${panel('people', 'roles', `<div class="table-wrap"><table class="matrix">
         <thead><tr><th>What they can do</th>${Object.values(ME.roles).map((r) => `<th>${esc(r.label)}</th>`).join('')}</tr></thead><tbody>
         ${[['See bowlers, tournaments, scores and averages', 'view'], ['Download lists (CSV)', 'view'], ['Change bowler records, years and averages', 'edit'],
-          ['Upload standings and change scores', 'edit'], ['Cleanup: shared GG#s, duplicates, merges', 'edit'], ['Add people, change roles, reset passwords', 'people']]
+          ['Upload standings and change scores', 'edit'], ['Review and approve membership applications', 'edit'], ['Cleanup: shared GG#s, records to check', 'edit'],
+          ['Merge two bowler records into one', 'merge'], ['Add people, change roles, reset passwords', 'people']]
           .map(([what, perm]) => `<tr><td>${what}</td>${Object.values(ME.roles).map((r) => `<td>${r.can.includes(perm) ? '<span class="yes" aria-label="yes">✓</span>' : '<span class="no" aria-label="no">—</span>'}</td>`).join('')}</tr>`).join('')}
         </tbody></table></div>
         <p class="small muted">${Object.values(ME.roles).map((r) => `<b>${esc(r.label)}:</b> ${esc(r.about)}`).join('<br>')}</p>`)}
@@ -762,6 +767,190 @@
     }));
   }
 
+  // ---------- membership applications ----------
+  let appCountAt = 0;
+  async function refreshAppCount(force) {
+    if (!ME || ME.user.must_change_password) return;
+    if (!force && Date.now() - appCountAt < 60000) return; // at most once a minute
+    appCountAt = Date.now();
+    try {
+      const c = (await api('applications?status=new')).counts.new;
+      const el = document.getElementById('appcount');
+      el.textContent = c;
+      el.hidden = !c;
+    } catch { /* not important */ }
+  }
+  const fmtDay = (ms) => (ms ? new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : '');
+  const fmtYmd = (d) => { const m = String(d || '').match(/^(\d{4})-(\d{2})-(\d{2})$/); return m ? new Date(+m[1], m[2] - 1, +m[3]).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : d || ''; };
+  const APP_STATUS = { new: ['New', 'gold'], approved: ['Approved', 'green'], declined: ['Declined', 'red'] };
+  const appTag = (st) => `<span class="tag ${APP_STATUS[st]?.[1] || ''}">${esc(APP_STATUS[st]?.[0] || st)}</span>`;
+  const sizeText = (n) => (n > 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+
+  async function applications(query) {
+    setNav('applications');
+    const status = ['new', 'approved', 'declined', 'all'].includes(query.get('status')) ? query.get('status') : 'new';
+    const q = query.get('q') || '';
+    const data = await api(`applications?status=${status}&q=${encodeURIComponent(q)}`);
+    const c = data.counts;
+    const list = data.applications;
+    app.innerHTML = `
+      <div class="pagehead"><div class="title"><h1>Membership applications</h1><span class="muted small">From the Join form on the website</span></div>
+        ${list.length ? '<button type="button" class="ghost small" id="csv">Download this list (CSV)</button>' : ''}</div>
+      <div class="tabs" role="tablist">${[['new', 'New'], ['approved', 'Approved'], ['declined', 'Declined'], ['all', 'All']].map(([k, label]) =>
+        `<button type="button" role="tab" data-st="${k}" aria-selected="${k === status}">${label} <span class="n ${k === 'new' && c.new ? 'red' : ''}">${fmtNum(c[k])}</span></button>`).join('')}</div>
+      <div class="toolbar"><input id="aq" type="search" value="${esc(q)}" placeholder="Search name, email, city, club or GG-reference" aria-label="Search applications"><span class="count">${list.length} shown</span></div>
+      ${list.length ? `<div class="table-wrap scroll"><table>
+        <thead><tr><th>Received</th><th>Name</th><th class="hide-sm">Club / association</th><th class="num">Score</th><th>Proof</th><th class="hide-sm">Checked</th><th>Status</th></tr></thead>
+        <tbody>${list.map((a) => `<tr class="click" data-a="${a.id}">
+          <td class="small">${esc(fmtDay(a.submitted_at))}</td>
+          <td><a href="#/application/${a.id}"><b>${esc(a.full_name)}</b></a> <span class="muted small">${esc(a.ref)}</span><div class="small muted">${esc(a.city)}, ${esc(a.state)}</div></td>
+          <td class="hide-sm">${esc(a.association)}</td>
+          <td class="num"><b>${a.score}</b> <span class="small muted">${esc(a.score_type)}</span></td>
+          <td class="small">${a.proof_method === 'mail' ? 'By mail' : `${a.files} file${a.files === 1 ? '' : 's'}`}</td>
+          <td class="hide-sm">${a.proof_ok ? '<span class="tag green">Proof ✓</span>' : ''}${a.fee_paid ? '<span class="tag green">Fee ✓</span>' : ''}${!a.proof_ok && !a.fee_paid ? '<span class="small muted">—</span>' : ''}</td>
+          <td>${appTag(a.status)}${a.status === 'approved' && a.gg_number ? ` <span class="small muted">#${esc(a.gg_number)}</span>` : ''}</td></tr>`).join('')}
+        </tbody></table></div>`
+        : `<div class="card muted">${q ? 'No applications match that search.' : status === 'new' ? 'No new applications. When someone sends the Join form on the website, it shows up here.' : 'None yet.'}</div>`}`;
+    const go = (st, qq) => { location.hash = `#/applications?status=${st}${qq ? `&q=${encodeURIComponent(qq)}` : ''}`; };
+    $$('[data-st]').forEach((b) => b.addEventListener('click', () => go(b.dataset.st, $('#aq').value.trim())));
+    let timer;
+    $('#aq').addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => go(status, $('#aq').value.trim()), 500); });
+    if (q) { const el = $('#aq'); el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+    $$('tr[data-a]').forEach((tr) => tr.addEventListener('click', (e) => { if (e.target.tagName !== 'A') location.hash = `#/application/${tr.dataset.a}`; }));
+    const csv = $('#csv');
+    if (csv) csv.addEventListener('click', () => downloadCsv(`gutter-gussie-applications-${status}.csv`, [
+      ['Reference', 'Status', 'Received', 'Name', 'Email', 'Phone', 'Street', 'Address line 2', 'City', 'State', 'ZIP', 'Club / association',
+        'League or tournament', 'Secretary / director', 'Score date', 'Score type', 'Score', 'Proof', 'Proof checked', 'Fee received', 'GG#'],
+      ...list.map((a) => [a.ref, a.status, a.submitted_at ? new Date(a.submitted_at).toISOString().slice(0, 10) : '', a.full_name, a.email, a.phone, a.street,
+        a.address_line2, a.city, a.state, a.zip, a.association, a.event_name, a.director, a.score_date, a.score_type, a.score,
+        a.proof_method === 'mail' ? 'By mail' : `${a.files} file(s)`, a.proof_ok ? 'Yes' : 'No', a.fee_paid ? 'Yes' : 'No', a.gg_number ?? '']),
+    ]));
+  }
+
+  // best guess at the club from what they typed ("Boise WBA" → nothing; "Twin Falls" → Twin Falls)
+  function guessClub(text) {
+    const t = String(text || '').toLowerCase();
+    let best = null;
+    for (const c of clubsCache) {
+      const name = c.name.toLowerCase().replace(/\s+(co\.|county)$/, '');
+      if (name.length > 2 && t.includes(name) && (!best || name.length > best.len)) best = { id: c.id, len: name.length };
+    }
+    return best ? best.id : '';
+  }
+
+  async function application(id) {
+    setNav('applications');
+    const d = await api(`applications/${id}`);
+    const a = d.application;
+    const open = a.status !== 'approved';
+    const words = a.full_name.trim().split(/\s+/);
+    const rows = (pairs) => `<div class="person" style="border:0;padding:0;background:none"><dl class="wide-dl">${pairs.filter(([, v]) => v).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl></div>`;
+    app.innerHTML = `
+      <div class="pagehead">
+        <div class="title"><a class="crumb" href="#/applications">← Applications</a><h1>${esc(a.full_name)}</h1><span class="gg">${esc(a.ref)}</span>${appTag(a.status)}</div>
+        <div class="row need-edit">
+          ${a.status === 'new' ? '<button type="button" class="danger small" id="decline">Decline</button>' : ''}
+          ${a.status === 'declined' ? '<button type="button" class="ghost small" id="reopen">Move back to New</button>' : ''}
+          ${can('people') ? '<button type="button" class="ghost small" id="delapp" title="Remove the application and its proof files">Delete</button>' : ''}
+        </div>
+      </div>
+      ${a.status === 'approved' && d.bowler ? `<div class="note" style="border-color:var(--green);background:var(--green-pale);color:var(--green)">Approved by ${esc(a.decided_by)}${a.decided_at ? ` on ${esc(fmtDay(Date.parse(a.decided_at)))}` : ''}. Bowler record: <a href="#/bowler/${d.bowler.id}"><b>${esc(fullName(d.bowler))}</b>${d.bowler.gg_number ? ` #${esc(d.bowler.gg_number)}` : ''}</a></div>` : ''}
+      ${a.status === 'declined' ? `<div class="note red">Declined by ${esc(a.decided_by)}${a.decided_at ? ` on ${esc(fmtDay(Date.parse(a.decided_at)))}` : ''}.</div>` : ''}
+      <div class="facts">
+        <div class="big"><span>Qualifying score</span><b>${a.score}</b> <span class="tag">${esc(a.score_type)}</span></div>
+        <div><span>Score date</span><b>${esc(fmtYmd(a.score_date))}</b></div>
+        <div><span>Received</span><b>${esc(fmtDay(a.submitted_at))}</b></div>
+        <div><span>Proof</span><b>${a.proof_method === 'mail' ? 'By mail' : `${d.files.length} file${d.files.length === 1 ? '' : 's'}`}</b></div>
+      </div>
+      <div class="split">
+        <div>
+          <div class="card"><h3 style="margin-bottom:8px">Applicant</h3>${rows([
+            ['Email', `<a href="mailto:${esc(a.email)}">${esc(a.email)}</a>`], ['Phone', `<a href="tel:${esc(a.phone.replace(/\D/g, ''))}">${esc(a.phone)}</a>`],
+            ['Mailing address', esc([a.street, a.address_line2, `${a.city}, ${a.state} ${a.zip}`].filter(Boolean).join('\n')).replace(/\n/g, '<br>')],
+            ['Club / association', esc(a.association)]])}</div>
+          <div class="card"><h3 style="margin-bottom:8px">Qualifying score</h3>${rows([
+            ['League or tournament', esc(a.event_name)], ['Secretary / director', esc(a.director)], ['Date', esc(fmtYmd(a.score_date))],
+            ['Score', `${a.score} scratch ${esc(a.score_type)}`]])}</div>
+        </div>
+        <div>
+          <div class="card"><h3 style="margin-bottom:8px">Proof &amp; fee</h3>
+            ${a.proof_method === 'mail' ? '<p class="small">They chose to <b>mail</b> a hard copy of their recap or standing sheet with the $20 fee.</p>'
+              : `<ul class="files">${d.files.map((f) => `<li><span class="fname" title="${esc(f.name)}">📄 ${esc(f.name)}</span><span class="small muted">${sizeText(f.size)}</span>
+                  <a class="btn ghost small" href="/api/applications/files/${f.id}" target="_blank" rel="noopener">View</a>
+                  <a class="btn ghost small" href="/api/applications/files/${f.id}?download=1">Download</a></li>`).join('') || '<li class="muted">No files.</li>'}</ul>`}
+            <div class="checks">
+              <label class="check"><input type="checkbox" id="proof_ok"${a.proof_ok ? ' checked' : ''}> Proof checked</label>
+              <label class="check"><input type="checkbox" id="fee_paid"${a.fee_paid ? ' checked' : ''}> $20 fee received</label>
+            </div>
+            <div class="field" style="margin-top:8px"><label for="notes">Notes for the club</label><textarea id="notes" rows="2">${esc(a.notes)}</textarea></div>
+            <div class="row need-edit" style="margin-top:8px"><button type="button" class="ghost small" id="savenotes">Save notes</button></div>
+          </div>
+          ${open ? `<div class="card need-edit" id="approvebox"><h3 style="margin-bottom:8px">Approve membership</h3>
+            ${d.matches.length ? `<p class="small muted" style="margin-bottom:6px">Already in the records? (a returning member, or someone entered by hand)</p>
+              ${d.matches.map((m) => `<label class="choice"><input type="radio" name="target" value="${m.id}"><span><b>${esc(fullName(m))}</b>${m.gg_number ? ` #${esc(m.gg_number)}` : ''}
+                <span class="small muted">· ${esc(m.club || 'no club')}${m.qualified_date ? ` · qualified ${esc(m.qualified_date)}` : ''}${m.status ? ` · ${esc(m.status)}` : ''}${m.email && m.email.toLowerCase() === a.email.toLowerCase() ? ' · <b>same email</b>' : ''}</span>
+                <a href="#/bowler/${m.id}" target="_blank" rel="noopener" class="small">open</a></span></label>`).join('')}` : ''}
+            <label class="choice on"><input type="radio" name="target" value="new" checked><span><b>Make a new bowler record</b></span></label>
+            <div id="newrec" class="grid two-col" style="margin:8px 0">
+              <div class="field"><label for="n-first">First name</label><input id="n-first" value="${esc(words.length > 1 ? words.slice(0, -1).join(' ') : words[0])}"></div>
+              <div class="field"><label for="n-last">Last name</label><input id="n-last" value="${esc(words.length > 1 ? words[words.length - 1] : '')}"></div>
+              <div class="field"><label for="n-gg">Gutter Gussie #</label><input id="n-gg" type="number" value="${d.next_gg}"></div>
+              <div class="field"><label for="n-club">Club</label><select id="n-club">${clubOptions(guessClub(a.association + ' ' + a.city), '— Choose —')}</select></div>
+              <div class="field"><label for="n-qual">Qualified</label><input id="n-qual" value="${esc(a.score_date)}" placeholder="YYYY-MM-DD"></div>
+            </div>
+            <p class="small muted">The record gets their address, phone, email and qualifying score from the application. #${d.next_gg} is the next unused GG#.</p>
+            <button type="button" id="approve">Approve</button>
+          </div>` : ''}
+        </div>
+      </div>
+      <div class="card"><h3 style="margin-bottom:8px">History</h3>${feedHtml(d.history, 'Nothing yet.')}</div>`;
+
+    const save = async (body, msg) => {
+      try { await api(`applications/${id}`, { method: 'PUT', body }); toast(msg); refreshAppCount(true); render(); } catch (err) { toast(err.message, true); }
+    };
+    if (can('edit')) {
+      $('#proof_ok').addEventListener('change', (e) => save({ proof_ok: e.target.checked }, e.target.checked ? 'Proof marked as checked' : 'Unmarked'));
+      $('#fee_paid').addEventListener('change', (e) => save({ fee_paid: e.target.checked }, e.target.checked ? 'Fee marked as received' : 'Unmarked'));
+      $('#savenotes').addEventListener('click', () => save({ notes: $('#notes').value }, 'Notes saved'));
+    }
+    const dec = $('#decline');
+    if (dec) dec.addEventListener('click', () => { if (confirm(`Decline ${a.full_name}'s application?\n\nYou can move it back to New later.`)) save({ status: 'declined' }, 'Declined'); });
+    const reo = $('#reopen');
+    if (reo) reo.addEventListener('click', () => save({ status: 'new' }, 'Moved back to New'));
+    const del = $('#delapp');
+    if (del) del.addEventListener('click', async () => {
+      if (!confirm(`Delete ${a.full_name}'s application ${a.ref} and its proof files?\n\nThis can't be undone. A bowler record made from it is kept.`)) return;
+      try { await api(`applications/${id}`, { method: 'DELETE' }); toast('Application deleted'); refreshAppCount(true); location.hash = '#/applications'; } catch (err) { toast(err.message, true); }
+    });
+    const box = $('#approvebox');
+    if (box) {
+      const sync = () => {
+        const v = box.querySelector('input[name=target]:checked').value;
+        $('#newrec').hidden = v !== 'new';
+        box.querySelectorAll('.choice').forEach((c) => c.classList.toggle('on', c.querySelector('input').checked));
+        $('#approve').textContent = v === 'new' ? 'Approve and make the bowler record' : 'Approve and add to this record';
+      };
+      box.querySelectorAll('input[name=target]').forEach((r) => r.addEventListener('change', sync));
+      sync();
+      $('#approve').addEventListener('click', async () => {
+        const v = box.querySelector('input[name=target]:checked').value;
+        const missing = [!a.proof_ok && 'proof checked', !a.fee_paid && 'fee received'].filter(Boolean);
+        if (missing.length && !confirm(`This application isn’t marked ${missing.join(' or ')} yet. Approve anyway?`)) return;
+        const body = v === 'new'
+          ? { first_name: $('#n-first').value, last_name: $('#n-last').value, gg_number: $('#n-gg').value, club_id: $('#n-club').value, qualified_date: $('#n-qual').value }
+          : { bowler_id: Number(v) };
+        if (v === 'new' && !body.club_id && !confirm('No club chosen. Approve without a club?')) return;
+        $('#approve').disabled = true;
+        try {
+          const res = await api(`applications/${id}/approve`, { method: 'POST', body });
+          toast(`Approved: ${fullName(res.bowler)}${res.bowler.gg_number ? ` #${res.bowler.gg_number}` : ''}`);
+          refreshAppCount(true);
+          render();
+        } catch (err) { toast(err.message, true); $('#approve').disabled = false; }
+      });
+    }
+  }
+
   // ---------- cleanup queues ----------
   const QUEUES = {
     conflict: { title: 'Shared GG#s', unit: 'numbers', blurb: 'Two people with the same Gutter Gussie number. Decide who owns it and give the other her correct number, or merge them if they’re the same person.' },
@@ -860,9 +1049,9 @@
           <div class="row"><input type="number" class="ggin" value="${esc(p.gg_number ?? '')}" style="max-width:130px">
           <button type="button" class="ghost small usenext">Next unused (#${esc(d.next_free)})</button></div></div>
         <div class="row"><button type="button" class="small savegg">Save number</button>
-          <button type="button" class="ghost small mergehere">Same person: merge into this one</button></div>`)).join('')}
+          ${can('merge') ? '<button type="button" class="ghost small mergehere">Same person: merge into this one</button>' : ''}</div>`)).join('')}
       </div>
-      <p class="muted small">Change the number on whoever doesn’t own #${esc(d.gg_number)}. Once no one else shares it, the next one comes up.</p>`;
+      <p class="muted small">Change the number on whoever doesn’t own #${esc(d.gg_number)}. Once no one else shares it, the next one comes up.${can('merge') ? '' : ' If they’re the same person, Skip and ask a manager to merge them.'}</p>`;
     $('#q-skip').addEventListener('click', () => goQueue('conflict', d.cursor));
     $$('.person').forEach((card) => {
       const p = people.find((x) => String(x.id) === card.dataset.p);
@@ -879,7 +1068,7 @@
           goQueue('conflict', d.cursor - 1); // show this number again if it's still shared, otherwise the next one
         } catch (err) { toast(err.message, true); }
       });
-      card.querySelector('.mergehere').addEventListener('click', async () => {
+      if (card.querySelector('.mergehere')) card.querySelector('.mergehere').addEventListener('click', async () => {
         const others = people.filter((x) => x.id !== p.id);
         if (await mergeInto(p, others, `Merge ${others.map(fullName).join(', ')} into ${fullName(p)}?`)) goQueue('conflict', d.cursor - 1);
       });
@@ -891,13 +1080,14 @@
     app.innerHTML = `${queueBar('dups', d.left, d.cursor)}
       <h1>Same person?</h1>
       <p class="muted">${people.length} records named <b>${esc(fullName(people[0]))}</b> in ${esc(people[0].club || 'no club')}.</p>
-      <div class="people">${people.map((p) => personCard(p, `<div class="row" style="margin-top:12px"><button type="button" class="small keep">Keep this one, merge the other${people.length > 2 ? 's' : ''} into it</button></div>`)).join('')}</div>
+      <div class="people">${people.map((p) => personCard(p, can('merge') ? `<div class="row" style="margin-top:12px"><button type="button" class="small keep">Keep this one, merge the other${people.length > 2 ? 's' : ''} into it</button></div>` : '')).join('')}</div>
+      ${can('merge') ? '' : '<p class="small muted">If these are the same person, Skip and ask a manager to merge them. Only managers can merge records.</p>'}
       <div class="row"><button type="button" class="ghost" id="different">They’re different people</button></div>`;
     $('#q-skip').addEventListener('click', () => goQueue('dups', d.cursor));
     $('#different').addEventListener('click', async () => {
       try { await api('cleanup/not-duplicates', { method: 'POST', body: { ids: people.map((p) => p.id) } }); toast('Marked as different people'); goQueue('dups', d.cursor); } catch (err) { toast(err.message, true); }
     });
-    $$('.person').forEach((card) => card.querySelector('.keep').addEventListener('click', async () => {
+    $$('.person').forEach((card) => card.querySelector('.keep') && card.querySelector('.keep').addEventListener('click', async () => {
       const keep = people.find((x) => String(x.id) === card.dataset.p);
       const others = people.filter((x) => x.id !== keep.id);
       if (await mergeInto(keep, others, `Keep ${fullName(keep)} #${keep.gg_number ?? '?'} and merge ${others.length} other record${others.length > 1 ? 's' : ''} into it?`)) goQueue('dups', d.cursor);

@@ -15,3 +15,38 @@ function showReview(){const f=applicationForm.elements;const data=[['About you',
 applicationForm.addEventListener('submit',event=>{event.preventDefault();if(!validateStep(currentStep))return;if(currentStep<2)showStep(currentStep+1);else{for(let i=0;i<2;i++){if(!validateStep(i)){showStep(i);return}}if(looksAutomated()){showReceived();return}showReview()}});document.getElementById('previous-step').addEventListener('click',()=>showStep(currentStep-1));document.getElementById('edit-application').addEventListener('click',()=>showStep(2));stepButtons.forEach(button=>button.addEventListener('click',()=>{const target=Number(button.dataset.step);if(target<=currentStep||applicationForm.hidden){showStep(target);return}for(let i=currentStep;i<target;i++){if(!validateStep(i)){if(i!==currentStep)showStep(i);return}}showStep(target)}));showStep(0,false);
 
 const hallSearch=document.getElementById('hof-search'),hallClear=document.getElementById('hof-clear');function filterHall(){const query=hallSearch.value.trim().toLocaleLowerCase(),groups=[...document.querySelectorAll('[data-hof-year]')];let matches=0,years=0;groups.forEach(group=>{let visible=0;group.querySelectorAll('[data-hof-search]').forEach(row=>{row.hidden=!row.dataset.hofSearch.includes(query);if(!row.hidden){matches++;visible++}});group.hidden=!visible;if(visible)years++});hallClear.hidden=!query;document.getElementById('hof-empty').hidden=matches>0;document.getElementById('hof-count').textContent=matches+' '+(matches===1?'entry':'entries')+' across '+years+' '+(years===1?'induction year':'induction years')}hallSearch.addEventListener('input',filterHall);hallClear.addEventListener('click',()=>{hallSearch.value='';filterHall();hallSearch.focus()});
+
+/* Send the membership application to the club (Director Portal). Steps: create → upload each proof file → complete.
+   The server checks everything again; if it rejects a field, the form jumps back to that step and shows why. */
+(()=>{const sendBtn=document.getElementById('send-application'),status=document.getElementById('send-status'),received=document.getElementById('application-received')
+if(!sendBtn)return
+let joinConfig={turnstile_site_key:'',uploads:true},turnstileWidget=null,turnstileToken=''
+fetch('/api/join/config').then(r=>r.ok?r.json():null).then(c=>{if(!c)return
+joinConfig=c
+if(!c.uploads){const mail=applicationForm.querySelector('[name=proofMethod][value=mail]');if(mail&&!mail.checked)mail.click()}
+if(c.turnstile_site_key){const s=document.createElement('script');s.src='https://challenges.cloudflare.com/turnstile/v0/api.js?onload=ggTurnstile&render=explicit';s.async=true;window.ggTurnstile=()=>{const slot=document.getElementById('turnstile-slot');slot.hidden=false;turnstileWidget=window.turnstile.render(slot,{sitekey:c.turnstile_site_key,action:'apply',callback:t=>{turnstileToken=t;document.getElementById('turnstile-error').hidden=true},'expired-callback':()=>{turnstileToken=''}})};document.head.appendChild(s)}}).catch(()=>{})
+const say=(msg,err=false)=>{status.textContent=msg;status.hidden=!msg;status.classList.toggle('err',err)}
+async function call(url,opts){const res=await fetch(url,opts);let data={};try{data=await res.json()}catch(e){}if(!res.ok){const e=new Error(data.error||'Something went wrong. Please try again.');e.field=data.field;e.step=data.step;throw e}return data}
+function showFieldProblem(e){if(e.step==null)return false
+showStep(e.step)
+if(e.field==='score-proof'){const pe=document.getElementById('proof-error');pe.textContent=e.message;pe.hidden=false;proofInput.focus();return true}
+if(e.field==='turnstile'){const te=document.getElementById('turnstile-error');te.textContent=e.message;te.hidden=false;if(turnstileWidget!=null&&window.turnstile)window.turnstile.reset(turnstileWidget);turnstileToken='';return true}
+const input=applicationForm.elements[e.field];if(input&&input.closest&&input.closest('label')){fieldError(input,e.message);input.focus();return true}return false}
+sendBtn.addEventListener('click',async()=>{const f=applicationForm.elements,upload=f.proofMethod.value==='upload'
+sendBtn.disabled=true;say('Sending your application…')
+try{const created=await call('/api/join',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({fullName:f.fullName.value,email:f.email.value,phone:f.phone.value,street:f.street.value,addressLine2:f.addressLine2.value,city:f.city.value,state:f.state.value,zip:f.zip.value,association:f.association.value,eventName:f.eventName.value,director:f.director.value,scoreDate:f.scoreDate.value,scoreType:f.scoreType.value,score:Number(f.score.value),proofMethod:f.proofMethod.value,fileCount:upload?proofFiles.length:0,acknowledged:f.acknowledged.checked,website:f.website.value,elapsedMs:formStartedAt?Date.now()-formStartedAt:0,turnstileToken})})
+const auth={'x-upload-token':created.uploadToken}
+if(upload){for(let i=0;i<proofFiles.length;i++){const file=proofFiles[i].file;say(`Sending proof file ${i+1} of ${proofFiles.length} (${file.name})…`);await call(`/api/join/${created.id}/files`,{method:'PUT',headers:{...auth,'x-file-name':encodeURIComponent(file.name),'content-type':file.type||'application/octet-stream'},body:file})}}
+const done=await call(`/api/join/${created.id}/complete`,{method:'POST',headers:{...auth,'content-type':'application/json'},body:'{}'})
+const first=f.fullName.value.trim().split(/\s+/)[0]
+received.replaceChildren()
+const h=document.createElement('h3');h.textContent=`Thank you, ${first}!`
+const p1=document.createElement('p');p1.textContent='Your application was sent to the Idaho Gutter Gussie Club. Your reference number is:'
+const ref=document.createElement('p');ref.className='ref';ref.textContent=done.ref
+const p2=document.createElement('p');p2.textContent=(upload?'':'Mail a hard copy of your recap or standing sheet with your $20 fee, and write your reference number on it. ')+`The club will check your proof and contact you at ${f.email.value.trim()} about your membership${upload?' and the $20 fee':''}.`
+received.append(h,p1,ref,p2)
+reviewPanel.hidden=true;applicationForm.hidden=true;received.hidden=false;received.focus();say('')
+document.querySelector('.wizard-heading>div>p').textContent='Application sent.'}
+catch(e){sendBtn.disabled=false
+if(!showFieldProblem(e))say(e.message+' If this keeps happening, email the club.',true)
+else say('')}})})()
