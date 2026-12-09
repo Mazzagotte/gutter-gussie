@@ -1,0 +1,127 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { buildIndex, matchName, soundKey, parseListName } from '../src/names.js';
+
+const people = [
+  { id: 1, gg_number: 14163, first_name: 'Kelsey', last_name: 'Strand', club: 'Ada County', qualified_date: '2024-04-07', years: [2024, 2025, 2026] },
+  { id: 2, gg_number: 9001, first_name: 'Karen', last_name: 'Strand', club: 'Pocatello', qualified_date: '1990-01-01', years: [1995] },
+  { id: 3, gg_number: 500, first_name: 'Barbara', last_name: 'Smith', club: 'Nampa', years: [2022] },
+  { id: 4, gg_number: 501, first_name: 'Amy', last_name: 'Eggleston', previous_names: 'McDonald', club: 'Ada County', years: [2023] },
+  { id: 5, gg_number: 502, first_name: 'Adra', last_name: 'Jones', club: 'Emmett', years: [2021] },
+  { id: 6, gg_number: 8362, first_name: 'Linda', last_name: 'Seelhoff', club: 'Jerome', years: [2010] },
+  { id: 7, gg_number: 600, first_name: 'Mary', last_name: 'Miller', club: 'Buhl', years: [2024] },
+  { id: 8, gg_number: 601, first_name: 'Mary', last_name: 'Miller', club: 'Malad', years: [2001] },
+  { id: 9, gg_number: 700, first_name: 'Sue', last_name: 'Hall', club: 'Salmon', qualified_date: '2026-01-10', years: [2026] },
+  { id: 10, gg_number: 701, first_name: 'Cheryl', last_name: 'Lee', club: 'Malad', years: [2019] },
+  { id: 11, gg_number: 702, first_name: 'Deanna', last_name: 'Morton', club: 'Ada County', years: [2024] },
+  { id: 12, gg_number: 703, first_name: 'Jo Ann', last_name: 'Smith-Jones', club: 'Filer', years: [2012] },
+];
+const index = buildIndex(people);
+const m = (name, ctx) => matchName(index, name, ctx);
+
+test('sound keys line up spellings that sound the same', () => {
+  assert.equal(soundKey('Kelsey'), soundKey('Kelsie'));
+  assert.equal(soundKey('Kelsey'), soundKey('Kelsee'));
+  assert.equal(soundKey('Cheryl'), soundKey('Sheryl'));
+  assert.equal(soundKey('Christine'), soundKey('Kristine'));
+  assert.notEqual(soundKey('Kelsey'), soundKey('Karen'));
+});
+
+test('parses list formats', () => {
+  const p = parseListName('STRAND, KELSEY');
+  assert.equal(p.first, 'kelsey');
+  assert.ok(p.lasts.has('strand'));
+  assert.ok(parseListName('Amy Eggleston (McDonald)').altWords.has('mcdonald'));
+  assert.ok(parseListName('Mary Miller Jr.').lasts.has('miller'));
+});
+
+test('exact name is sure', () => {
+  const r = m('Kelsey Strand');
+  assert.equal(r.match_id, 1);
+  assert.equal(r.confidence, 'sure');
+});
+
+test('"Last, First" and capitals', () => assert.equal(m('STRAND, KELSEY').match_id, 1));
+
+test('initial needs the club to pick between two K. Strands', () => {
+  assert.equal(m('K. Strand').confidence, 'none');
+  const r = m('K. Strand', { club: 'Ada County' });
+  assert.equal(r.match_id, 1);
+  assert.equal(r.confidence, 'sure');
+});
+
+test('sound-alike first name links but is flagged', () => {
+  const r = m('Kelsie Strand');
+  assert.equal(r.match_id, 1);
+  assert.equal(r.confidence, 'likely');
+  assert.match(r.reasons.join(' '), /sounds alike/);
+});
+
+test('nickname is sure', () => {
+  const r = m('Barb Smith');
+  assert.equal(r.match_id, 3);
+  assert.equal(r.confidence, 'sure');
+});
+
+test('previous (maiden) name finds her', () => {
+  const r = m('Amy McDonald');
+  assert.equal(r.match_id, 4);
+  assert.equal(r.confidence, 'sure');
+  assert.equal(m('Amy Eggleston (McDonald)').match_id, 4);
+});
+
+test('one-letter typo in first name is likely', () => {
+  const r = m('Abra Jones');
+  assert.equal(r.match_id, 5);
+  assert.equal(r.confidence, 'likely');
+});
+
+test('typo in last name is likely', () => {
+  const r = m('Linda Seeloff');
+  assert.equal(r.match_id, 6);
+  assert.equal(r.confidence, 'likely');
+});
+
+test('two people with the same name: bowled that year is only "likely"', () => {
+  assert.equal(m('Mary Miller').confidence, 'none');
+  const r = m('Mary Miller', { year: 2024 });
+  assert.equal(r.match_id, 7);
+  assert.equal(r.confidence, 'likely');
+  const c = m('Mary Miller', { year: 2024, club: 'Buhl' });
+  assert.equal(c.confidence, 'sure');
+});
+
+test('joined after the year is never sure', () => {
+  const r = m('Sue Hall', { year: 2024 });
+  assert.notEqual(r.confidence, 'sure');
+  assert.match(r.candidates[0].warn.join(' '), /Joined in 2026/);
+});
+
+test('different first name is not matched but is suggested', () => {
+  const r = m('Wendy Strand');
+  assert.equal(r.confidence, 'none');
+  assert.ok(r.candidates.some((c) => c.id === 1));
+});
+
+test('GG# with the right name is sure; with a different name it is flagged', () => {
+  assert.equal(m('Kelsey Strand', { gg: 14163 }).confidence, 'sure');
+  const r = m('Sheryl Lee', { gg: 14163 });
+  assert.equal(r.match_id, 1);
+  assert.equal(r.confidence, 'likely');
+});
+
+test('sound-alike Sheryl/Cheryl, Christine/Kristine style', () => {
+  const r = m('Sheryl Lee');
+  assert.equal(r.match_id, 10);
+});
+
+test('doubles initial with club: D. Morton', () => {
+  assert.equal(m('D. Morton', { club: 'Ada County' }).match_id, 11);
+});
+
+test('hyphenated last name and two-word first name', () => {
+  assert.equal(m('Jo Ann Smith-Jones').confidence, 'sure');
+  assert.equal(m('Joann Jones').match_id, 12);
+});
+
+test('nobody close', () => assert.equal(m('Zelda Quark').candidates.length, 0));

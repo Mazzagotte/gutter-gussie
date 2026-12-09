@@ -77,10 +77,20 @@ The Join form on the public site sends applications to the portal (**Application
 | Director Portal page | `public/manage/` |
 | Sign-in page | `public/login/` |
 | Portal API, sign-in, roles (Worker) | `src/index.js` |
+| Name matching for every import (tests: `npm test`) | `src/names.js`, `test/names.test.js` |
 | First manager account | `tools/create_manager.py` |
-| Database tables | `migrations/` (200 games: `0006_games_200.sql`) |
+| Database tables | `migrations/` (200 games: `0006_games_200.sql`; honor match notes: `0007_honor_match_note.sql`) |
 | Old spreadsheet → seed file converter | `tools/clean_spreadsheets.py` |
 | Old 200-game lists → import file | `tools/clean_200_games.py` |
+
+## Name matching
+
+Standings uploads, the champions / Hall of Fame import, the 200-game import, the “Scores without a bowler” queue and membership applications all use `src/names.js`. It scores every member against a name from a list and explains why:
+
+- **Name:** exact, previous (maiden) name, a name in brackets (“Valeria (Ranae)”), a known nickname (Barb / Barbara), a sound-alike spelling (Kelsey / Kelsie / Kelsee, Cheryl / Sheryl), a one-letter typo (Abra / Adra), “Last, First” order, initials, Jr./Sr.
+- **Context:** same GG#, same club, bowled that year; joined after that year or died before it counts against her.
+
+Results: **sure** (real name match, clearly ahead of anyone else) is linked; **likely** (close spelling, initial only, GG# with another name, or two people with the same name where only one bowled that year) is linked but flagged to check, with the reason; otherwise nobody is linked and the best guesses are listed first. To add a nickname, add it to `NICK_GROUPS` in `src/names.js` and run `npm test`.
 
 ## Tournament results (public site)
 
