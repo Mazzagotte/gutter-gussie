@@ -232,3 +232,30 @@ input,select,textarea,button{font-family:var(--font-body)}
 .host-swipe{display:none;font:600 14px var(--font-body);color:var(--color-muted);text-align:center;margin:8px 0 0}
 @media(max-width:660px){.host-map{height:540px}.host-swipe{display:block}}
 .host-confirm{background:var(--color-gold-pale);color:var(--color-gold-ink);border:1px solid var(--color-gold)}
+/* Consistency pass (Dec 2026): shared rules so every page and tab lines up. */
+/* Section spacing: content sections 64px, matching the other tabs. */
+.hosts-section{padding:64px 0}
+.hosts-top{grid-template-columns:minmax(0,.85fr) minmax(0,1.15fr)}
+@media(max-width:900px){.hosts-top{grid-template-columns:minmax(0,1fr)}}
+/* Champions tab sits on the same cream ground as the other tabs, and its second section lines up with the page edge. */
+.champ-search-section{background:transparent}
+.champ-records .champ-panel{max-width:1240px}
+.champ-records .champ-bars{max-width:900px}
+/* Our Story's section bar matches the Tournament tab bar. */
+.story-nav>.wrap{justify-content:center;gap:45px}
+.story-nav a{font:600 21px var(--font-body);color:var(--color-ink);padding:6px 0;border-bottom:3px solid transparent}
+.story-nav a:hover{text-decoration:none;border-bottom-color:var(--color-border-dark)}
+/* Both bars stay on one line on phones and scroll sideways if needed. */
+@media(max-width:800px){
+ .tourney-subnav .wrap,.tourney-subnav>.wrap,.story-nav>.wrap{flex-wrap:nowrap;overflow-x:auto;white-space:nowrap;justify-content:flex-start;gap:22px;scrollbar-width:none}
+ .tourney-subnav a,.story-nav a{font-size:16px;flex:none}
+ .tourney-subnav>.wrap,.story-nav>.wrap{gap:14px;padding-left:16px;padding-right:16px}
+}
+@media(min-width:801px){.tourney-subnav>.wrap,.story-nav>.wrap{gap:45px}}
+/* Officer cards: whole card outline, same as the "How can we help?" cards. */
+.officer-card{background:var(--color-cream);border:1px solid var(--color-border);border-radius:var(--radius-small);padding:24px}
+.officers-grid{gap:20px}
+/* Portrait captions: no letter-spacing on body text. */
+.story-portraits figcaption span{letter-spacing:0}
+/* Home steps: the arrows sit beside the headings, clear of the text. */
+.step:not(:last-child):after{top:-14px;right:-34px;font-size:40px}
