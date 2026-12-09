@@ -104,6 +104,9 @@
 
   function setNav(name) {
     $$('[data-nav]', document).forEach((a) => a.classList.toggle('on', a.dataset.nav === name));
+    // Phones: the menu scrolls sideways, so bring the current page's link into view.
+    const nav = document.querySelector('.top nav'), on = nav && nav.querySelector('a.on');
+    if (on && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = on.offsetLeft - nav.offsetLeft - (nav.clientWidth - on.offsetWidth) / 2;
   }
 
   // Tabs: tabsHtml() draws the buttons, panels are <section role="tabpanel" data-tab="key">.
@@ -1162,7 +1165,7 @@
       <div class="tabs" role="tablist">${[['', 'All'], ['hall_of_fame', 'Hall of Fame'], ['champion', 'Champions'], ['game', 'High games'], ['series', 'High series'], ['other', 'Other']]
         .map(([k, l]) => `<button type="button" role="tab" data-k="${k}" aria-selected="${k === kind}">${l}${k && cnt[k] ? ` <span class="n">${fmtNum(cnt[k].n)}</span>` : ''}</button>`).join('')}</div>
       <div class="toolbar"><input id="hq" type="search" value="${esc(q)}" placeholder="Search name, title or details" aria-label="Search honors">
-        ${totalUnlinked ? `<label class="check" style="margin:0;flex:none"><input type="checkbox" id="hun"${unlinked ? ' checked' : ''}> Only not linked to a member (${totalUnlinked})</label>` : ''}
+        ${totalUnlinked ? `<label class="check nowrap" style="margin:0;flex:none"><input type="checkbox" id="hun"${unlinked ? ' checked' : ''}> Only not linked to a member (${totalUnlinked})</label>` : ''}
         <span class="count">${d.honors.length} shown</span></div>
       ${d.honors.length ? `<div class="table-wrap scroll"><table><thead><tr><th>Year</th><th>Honor</th><th>Member</th><th class="hide-sm">Details</th><th class="num">Score</th><th class="need-edit"></th></tr></thead><tbody>
         ${d.honors.map((h) => `<tr data-h="${h.id}"><td>${h.year ?? ''}</td><td><span class="tag ${h.kind === 'hall_of_fame' ? 'gold' : h.kind === 'champion' ? 'green' : ''}">${esc(HONOR_LABEL[h.kind] || h.kind)}</span> ${esc(h.title)}</td>
@@ -1535,11 +1538,12 @@
         ${f.need !== 'email' ? '<button type="button" class="ghost" id="llabels">Print mailing labels</button>' : ''}
         ${f.need !== 'address' ? '<button type="button" class="ghost" id="lemails">Copy email addresses</button>' : ''}
       </div>
-      <div class="table-wrap scroll"><table><thead><tr><th>Name</th><th class="hide-sm">Address</th><th class="hide-sm">Email</th><th>Club</th><th class="num">Last bowled</th></tr></thead><tbody>
+      <div class="table-wrap scroll"${d.rows.length ? '' : ' hidden'}><table><thead><tr><th>Name</th><th class="hide-sm">Address</th><th class="hide-sm">Email</th><th>Club</th><th class="num">Last bowled</th></tr></thead><tbody>
         ${d.rows.slice(0, 500).map((r) => `<tr><td><a href="#/bowler/${r.id}">${esc(r.last_name)}, ${esc(r.first_name)}</a></td>
           <td class="hide-sm small">${esc([r.address, [r.city, r.state].filter(Boolean).join(', '), r.zip].filter(Boolean).join(' '))}</td>
           <td class="hide-sm small">${esc(r.email)}</td><td>${esc(r.club || '')}</td><td class="num">${r.last_year ?? ''}</td></tr>`).join('')}
       </tbody></table></div>
+      ${d.rows.length ? '' : '<p class="empty-note">No one matches these filters. Try a wider choice above.</p>'}
       ${d.rows.length > 500 ? `<p class="small muted">Showing the first 500 here; downloads and labels include all ${fmtNum(d.rows.length)}.</p>` : ''}`;
     $('#lf').addEventListener('change', () => { location.hash = `#/lists?${new URLSearchParams(Object.fromEntries(new FormData($('#lf'))))}`; });
     const sm = $('#showmissing');
@@ -1612,7 +1616,7 @@
     const appsBy = Object.fromEntries(m.applications.map((a) => [a.status, a.n]));
     const people = (arr, fmt) => (arr.length ? arr.map(fmt).join(', ') : '<span class="muted">None</span>');
     app.innerHTML = `
-      <div class="pagehead"><div class="title"><a class="crumb" href="#/records">← Records</a><h1>${r.year} Annual report</h1></div>
+      <div class="pagehead"><div class="title"><a class="crumb" href="#/records">← Records</a><h1>${r.year} annual report</h1></div>
         <div class="row"><label for="ry" class="small" style="margin:0">Tournament year</label><select id="ry" style="width:auto">${Array.from({ length: 30 }, (_, i) => r.latest_year + 1 - i).map((y) => `<option${y === r.year ? ' selected' : ''}>${y}</option>`).join('')}</select>${printBtn}</div></div>
       ${DISCLAIMER}
       <div class="facts">
@@ -1884,7 +1888,7 @@
     ];
     app.innerHTML = `
       <div class="pagehead">
-        <div class="title"><a class="crumb" href="#/tournaments">← All years</a><h1>${year} Tournament</h1>
+        <div class="title"><a class="crumb" href="#/tournaments">← Tournaments</a><h1>${year} tournament</h1>
           <span class="muted small">${esc([info.location, info.dates].filter(Boolean).join(' · '))}</span></div>
         ${t.results.length ? '<button type="button" class="ghost small" id="csv">Download scores (CSV)</button>' : ''}
       </div>
@@ -2093,7 +2097,7 @@
     const list = await api('averages');
     app.innerHTML = `
       <div class="pagehead">
-        <div class="title"><h1>27-Game Averages</h1><span class="muted small">Bowled in the last six years</span></div>
+        <div class="title"><a class="crumb" href="#/records">← Records</a><h1>27-game averages</h1><span class="muted small">Bowled in the last six years</span></div>
         <button type="button" class="ghost small" id="csv">Download CSV</button>
       </div>
       <div class="toolbar">
