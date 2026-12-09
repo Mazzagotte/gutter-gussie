@@ -6,6 +6,8 @@
  *   names: bowlers in the order listed (doubles use first initials, as on the record)
  *   assocs: local associations, one per bowler or one for the whole pair/team
  *   tie: true when two bowlers shared a title
+ * years: older years carry only a host (from the 200-game lists). `span` labels a lumped range,
+ *   `detail` adds a short line, and a year with no host shows as not yet confirmed.
  * Names and spellings are copied from the club's Champions spreadsheet as provided.
  */
 window.GUSSIE_CHAMPIONS={
@@ -27,6 +29,41 @@ years:[
  {"year":2014,"annual":59,"host":"Emmett","entries":74},
  {"year":2013,"annual":58,"host":"Buhl","entries":74},
  {"year":2012,"annual":57,"host":"Jerome","entries":75},
+ {"year":2011,"host":"Malad"},
+ {"year":2010,"host":"Preston"},
+ {"year":2009,"host":"Mountain Home"},
+ {"year":2008,"host":"Homedale"},
+ {"year":2007,"host":"Challis"},
+ {"year":2006,"host":"Buhl"},
+ {"year":2005,"host":"Blackfoot"},
+ {"year":2004,"host":"Bear Lake"},
+ {"year":2003,"host":"Soda Springs"},
+ {"year":2002,"host":"Wood River"},
+ {"year":2001,"host":"Weiser"},
+ {"year":2000,"host":"Salmon"},
+ {"year":1999,"host":"Preston"},
+ {"year":1998,"host":"Power County"},
+ {"year":1997,"host":"Nyssa","detail":"Nyssa, Oregon"},
+ {"year":1996,"host":"Mountain Home"},
+ {"year":1995,"host":"Lincoln County"},
+ {"year":1994,"host":"Mini-Cassia"},
+ {"year":1993,"host":"McCall"},
+ {"year":1992,"host":"Malad"},
+ {"year":1991,"host":"Lost River"},
+ {"year":1990,"host":"Jerome"},
+ {"year":1989,"host":"Homedale"},
+ {"year":1988,"host":"Grangeville"},
+ {"year":1987,"host":"Gooding"},
+ {"year":1986,"host":"Filer"},
+ {"year":1985,"host":"Emmett"},
+ {"year":1984,"host":"Challis"},
+ {"year":1983,"host":"Buhl"},
+ {"year":1982,"host":"Blackfoot"},
+ {"year":1981,"host":"Bear Lake"},
+ {"year":1980,"host":"Wood River"},
+ {"year":1972,"span":"1972–79","host":"Weiser","detail":"Individual years still being confirmed"},
+ {"year":1968,"host":"Malad"},
+ {"year":1957,"detail":"The first club tournament"},
 ],
 titles:[
  {"year":2026,"event":"singles","div":1,"score":716,"names":["Alyssa Herndon","Shaylin Ridener"],"assocs":["Pocatello","Idaho Falls"],"tie":true},

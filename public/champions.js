@@ -1,4 +1,4 @@
-/* Past champions on the Tournament page: bowler search, titles by association, host sites.
+/* Past champions on the Tournament page: bowler search and titles by association.
    Reads window.GUSSIE_CHAMPIONS from champions-data.js. */
 (function(){
 const data=window.GUSSIE_CHAMPIONS;if(!data||!document.getElementById('tourney-champions'))return;
@@ -47,15 +47,8 @@ if(ranked.length<=SHOW)more.hidden=true;
 more.addEventListener('click',()=>{const open=more.getAttribute('aria-expanded')!=='true';more.setAttribute('aria-expanded',open);bars.querySelectorAll('li').forEach((li,i)=>{if(i>=SHOW)li.hidden=!open});more.textContent=open?'Show top 10':`Show all ${ranked.length} associations`});
 more.textContent=`Show all ${ranked.length} associations`;
 
-/* Host sites, newest first. Years after the latest results are marked upcoming. */
-const latest=Math.max(...years),hosts=document.getElementById('champ-hosts');
-data.years.slice().sort((a,b)=>b.year-a.year).forEach(y=>{const li=el('li','champ-host'+(y.year>latest?' upcoming':'')+(y.note?' cancelled':''));li.append(el('span','champ-year',y.year));const body=el('div');
- if(y.note){body.append(el('strong',null,'No tournament'),el('small',null,y.note.replace(/^No tournament /,'').replace(/^due to/,'Cancelled due to')))}
- else{body.append(el('strong',null,y.host),el('small',null,[ordinal(y.annual)+' annual',y.entries?y.entries+' entries':null].filter(Boolean).join(' · ')))}
- li.append(body);
- if(y.year>latest)li.append(el('span','champ-tag','Upcoming'));
- else if(years.has(y.year)){const b=el('button','champ-host-link','Champions →');b.type='button';b.setAttribute('aria-label',`See the ${y.year} champions`);b.addEventListener('click',()=>search(String(y.year)));li.append(b)}
- hosts.append(li)});
-const next=data.years.filter(y=>y.year>latest&&y.host).sort((a,b)=>a.year-b.year)[0];if(next)document.getElementById('next-tourney').textContent=`The ${ordinal(next.annual)} annual tournament is in ${next.host} in ${next.year}. Dates, fees, and entry details will be posted when available.`;
-const past=data.years.filter(y=>y.year<=latest&&y.host);document.getElementById('champ-host-summary').textContent=`${past.length} tournaments in ${new Set(past.map(y=>y.host)).size} communities since ${Math.min(...past.map(y=>y.year))}.`;
+/* The host sites map and list live in hosts.js; it opens a year's champions through this. */
+window.gussieShowChampions=search;
+const latest=Math.max(...years);
+const next=data.years.filter(y=>y.year>latest&&y.host&&y.annual).sort((a,b)=>a.year-b.year)[0];if(next)document.getElementById('next-tourney').textContent=`The ${ordinal(next.annual)} annual tournament is in ${next.host} in ${next.year}. Dates, fees, and entry details will be posted when available.`;
 })();
