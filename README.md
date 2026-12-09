@@ -50,6 +50,18 @@ npx wrangler d1 execute DB --remote --file first-manager.sql
 - **Annual report:** a printable page per tournament year: turnout and its 12-year trend, regions, top totals, first-timers, new members, members lost, bars earned and given, honors.
 - **Clubs & regions:** each club's region (Eastern, Central or Western), used for grouping and filters. Everyone can see every member.
 
+## Home page "By the numbers"
+
+The strip under the home page hero reads `/api/public/stats` (no sign-in, counts only, cached 15 minutes). Nothing is typed into the page:
+
+- **Gussies since 1957:** every member record. Shown rounded down (e.g. 13,600+) while duplicates are being cleaned up.
+- **Active members:** different bowlers in the last 5 tournaments with bowlers recorded.
+- **Annual tournaments:** the annual number of the latest tournament with bowlers recorded. The heading ("Seventy tournaments of Gussies.") follows it.
+- **200 games bowled:** every game with a real score, linked to a member or not; unclear entries wait. Shown rounded down.
+- **New Gussies:** qualified this calendar year (Mountain time); last year's count until the first new member is entered.
+
+If the call fails, the strip hides itself. To stop rounding a total, change `roundDown` in `public/stats.js`.
+
 ## Membership applications
 
 The Join form on the public site sends applications to the portal (**Applications** in the menu).
@@ -74,6 +86,7 @@ The Join form on the public site sends applications to the portal (**Application
 | Menu, page switching, form preview, Hall of Fame search | `public/site.js` |
 | Tournament results PDFs (one folder per year) | `public/documents/results/` |
 | Past champions, titles by association, host sites | `public/champions.js`, `public/champions-data.js` |
+| Home page "By the numbers" strip (counts from `/api/public/stats`) | `public/stats.js` |
 | Director Portal page | `public/manage/` |
 | Sign-in page | `public/login/` |
 | Portal API, sign-in, roles (Worker) | `src/index.js` |
