@@ -13,6 +13,8 @@
   const $$ = (sel, root = app) => [...root.querySelectorAll(sel)];
   const fmtNum = (n) => (n == null ? '' : Number(n).toLocaleString());
   const fullName = (b) => `${b.first_name || ''} ${b.last_name || ''}`.trim() || '(no name)';
+  // Shown wherever historical records appear: they're being rebuilt and aren't complete yet.
+  const DISCLAIMER = '<p class="disclaimer"><b>A work in progress.</b> Club records are being rebuilt from decades of handwritten lists and spreadsheets. Some years, scores and names may be missing or incomplete. If something needs correcting, fix it here or let the manager know.</p>';
   const STATUS_LABEL = { '': 'Not recorded', active: 'Active', inactive: 'Inactive', moved: 'Moved', deceased: 'Deceased' };
 
   async function api(path, opts = {}) {
@@ -178,6 +180,8 @@
       else if (view === 'clubs') await clubsPage();
       else if (view === 'bars') await barsPage(query);
       else if (view === 'honors') await honorsPage(query);
+      else if (view === 'games200') await games200Page();
+      else if (view === 'needs') await needsPage(query);
       else if (view === 'lists') await listsPage(query);
       else if (view === 'memoriam') await memoriamPage(query);
       else if (view === 'report') await reportPage(query);
@@ -213,6 +217,7 @@
         <a class="stat ${s.gg_conflicts ? 'warn' : ''}" href="#/cleanup/conflict"><b>${fmtNum(s.gg_conflicts)}</b>Share a GG# with someone else</a>
         <a class="stat ${s.needs_review ? 'warn' : ''}" href="#/cleanup/review"><b>${fmtNum(s.needs_review)}</b>Records to check</a>
         <a class="stat ${s.unmatched_results ? 'warn' : ''}" href="#/cleanup/unmatched"><b>${fmtNum(s.unmatched_results)}</b>Tournament scores without a bowler</a>
+        <a class="stat ${s.needs_data ? 'warn' : ''}" href="#/needs"><b>${fmtNum(s.needs_data)}</b>Records that need data</a>
       </div>
       <div class="card">
         <h2 style="margin-bottom:8px">Find a bowler</h2>
@@ -380,7 +385,9 @@
       ? { bowler: { status: 'active', games_200: 0 }, years: [], results: [], same_gg: [], average: null }
       : await api(`bowlers/${id}`);
     const b = data.bowler;
-    let years = data.years.map((y) => ({ year: y.year, uncertain: y.uncertain }));
+    let years = data.years.map((y) => ({ year: y.year, uncertain: y.uncertain, source: y.source || '' }));
+    const g200 = data.games200 || [];
+    const g200needs = g200.filter((g) => g.needs_data).length;
     const avg = data.average;
     const queueLeft = inQueue ? (await api('cleanup/summary')).review : 0;
     const f = (name, label, opts = {}) => `
@@ -393,6 +400,7 @@
       { key: 'profile', label: 'Profile' },
       { key: 'bowling', label: 'Years &amp; average', n: yearsBowled || '' },
       ...(isNew ? [] : [{ key: 'honors', label: 'Honors &amp; bars', n: (data.honors || []).filter((h) => h.kind !== 'bar').length || '' },
+        { key: 'games200', label: '200 games', n: g200.length || '', warn: g200needs > 0 },
         { key: 'scores', label: 'Scores', n: data.results.length || '' }, { key: 'history', label: 'History' }]),
       ...(isNew || !can('merge') ? [] : [{ key: 'merge', label: 'Merge' }]),
     ];
@@ -418,8 +426,8 @@
         <div><span>Last bowled</span><b>${lastYear || '—'}</b></div>
         <div><span>Club</span><b>${esc(b.club || '—')}</b></div>
         <div class="hide-sm"><span>Qualified</span><b>${esc(b.qualified_date || '—')}</b></div>
-        <div class="hide-sm"><span>200 games</span><b>${b.games_200 || 0}</b></div>
-      </div>`}
+        <div class="hide-sm"><span>200 games</span><b>${b.games_200 || 0}</b>${g200needs ? ' <span class="tag red">Needs data</span>' : ''}</div>
+      </div>${DISCLAIMER}`}
       ${tabsHtml('bowler', tabs, 'profile')}
       <form id="bf" autocomplete="off">
         ${panel('bowler', 'profile', `<div class="card">
@@ -452,7 +460,7 @@
             ${avg ? `<p class="small muted" style="margin-top:4px">${avg.value == null ? '' : `<b style="color:var(--ink)">${avg.value}</b> from ${esc(avg.method)}. `}${esc(avg.note || '')}</p>` : ''}
             <div class="grid two-col">
               ${f('usbc_average', 'USBC average', { type: 'number' })}${f('usbc_average_season', 'Season', { ph: '2025-26' })}
-              ${f('games_200', '# of 200 games', { type: 'number' })}${f('legacy_years_bowled', 'Years count from old sheet', { type: 'number' })}
+              ${f('legacy_years_bowled', 'Years count from old sheet', { type: 'number' })}
             </div>
             <p class="small muted" style="margin:8px 0 0">3+ years bowled with scores: last three years’ totals ÷ 27. Fewer: her USBC average.</p>
           </div>
@@ -460,7 +468,7 @@
             <h3>Years bowled <span class="muted" id="ycount"></span></h3>
             <div class="years" id="years" style="margin-top:8px"></div>
             <div class="row need-edit"><input id="newyear" type="number" placeholder="Add a year" style="max-width:130px" aria-label="Add a year"><button type="button" class="ghost small" id="addyear">Add</button></div>
-            <p class="small muted" style="margin:8px 0 0">Years bowled = the longer of this list or the old sheet’s count. Gold years had a “?” in the old sheet.</p>
+            <p class="small muted" style="margin:8px 0 0">Years bowled = the longer of this list or the old sheet’s count. Gold years had a “?” in the old sheet. Purple years were added because she bowled a 200 that year.</p>
           </div>
         </div>`)}
       </form>
@@ -469,6 +477,7 @@
           ${data.results.map((r) => `<tr><td><a href="#/tournament/${r.year}">${r.year}</a></td><td class="num">${r.event1 ?? ''}</td><td class="num">${r.event2 ?? ''}</td><td class="num">${r.event3 ?? ''}</td><td class="num"><b>${r.total ?? ''}</b></td><td>${esc(r.placing)}</td><td>${esc(r.award)}</td></tr>`).join('')}
           </tbody></table></div>` : '<div class="card muted">No scores on record yet. Scores come in from a tournament year’s standings.</div>')}
       ${isNew ? '' : panel('bowler', 'honors', `<div id="honorsbox">${bowlerHonorsHtml(data)}</div>`)}
+      ${isNew ? '' : panel('bowler', 'games200', `<div id="g200box">${bowler200Html(data)}</div>`)}
       ${isNew ? '' : panel('bowler', 'history', '<div id="hist"><p class="muted small">Loading…</p></div>')}
       ${isNew || !can('merge') ? '' : panel('bowler', 'merge', `<div class="card">
           <h3>Same person as another record?</h3>
@@ -487,12 +496,12 @@
       } catch (err) { box.innerHTML = `<div class="note red">${esc(err.message)}</div>`; }
     };
     wireTabs('bowler', (k) => { if (k === 'history') loadHistory(); });
-    if (!isNew) wireBowlerHonors(id, data);
+    if (!isNew) { wireBowlerHonors(id, data); wireBowler200(id, data); }
     if (tabMemory.bowler === 'history') loadHistory();
 
     const drawYears = () => {
       years.sort((x, y) => x.year - y.year);
-      $('#years').innerHTML = years.map((y, i) => `<span class="chip ${y.uncertain ? 'unsure' : ''}" title="${y.uncertain ? 'Marked with ? in the old sheet' : ''}">${y.year}${y.uncertain ? '?' : ''}<button type="button" class="need-edit" data-i="${i}" aria-label="Remove ${y.year}">×</button></span>`).join('') || '<span class="muted small">None listed</span>';
+      $('#years').innerHTML = years.map((y, i) => `<span class="chip ${y.uncertain ? 'unsure' : ''} ${y.source === '200 game' ? 'from200' : ''}" title="${y.uncertain ? 'Marked with ? in the old sheet' : y.source === '200 game' ? 'Added because she bowled a 200 that year' : ''}">${y.year}${y.uncertain ? '?' : ''}<button type="button" class="need-edit" data-i="${i}" aria-label="Remove ${y.year}">×</button></span>`).join('') || '<span class="muted small">None listed</span>';
       $('#ycount').textContent = years.length ? `(${years.length})` : '';
       $$('#years button').forEach((btn) => btn.addEventListener('click', () => { years.splice(Number(btn.dataset.i), 1); markDirty(); drawYears(); }));
     };
@@ -975,13 +984,15 @@
     const cards = [
       ['#/bars', 'Year bars', 'Who’s owed a bar, who’ll earn one at the next tournament, and bars handed out.'],
       ['#/honors', 'Honors & awards', 'Hall of Fame, champions, high games and series, on each member’s record.'],
+      ['#/games200', '200 games', 'Every 200 game on record, by year and by member. Managers load the old 200-game lists here.'],
+      ['#/needs', 'Needs data', 'Old entries waiting on a person: unknown years, unclear entries, names that didn’t match.'],
       ['#/lists', 'Mailing lists', 'Pick who to reach, then download a spreadsheet, print mailing labels or copy emails.'],
       ['#/memoriam', 'In memoriam', 'Members who have passed, by year, ready for the program or the annual meeting.'],
       ['#/report', 'Annual report', 'One printable page per tournament year: turnout, new members, bars, honors.'],
       ['#/averages', '27-game averages', 'Everyone’s average for tournament entry, with a CSV download.'],
       ['#/clubs', 'Clubs & regions', 'The local clubs and which region (Eastern, Central, Western) each is in.'],
     ];
-    app.innerHTML = `<div class="pagehead"><div class="title"><h1>Club records</h1></div></div>
+    app.innerHTML = `<div class="pagehead"><div class="title"><h1>Club records</h1></div></div>${DISCLAIMER}
       <div class="queues">${cards.map(([href, t, d]) => `<a class="card queue" href="${href}" style="text-decoration:none;color:inherit">
         <h2 style="margin-bottom:6px">${t}</h2><p class="small muted">${d}</p><span class="btn small ghost">Open</span></a>`).join('')}</div>`;
   }
@@ -1251,6 +1262,249 @@
     box.querySelectorAll('.bhedit').forEach((btn) => btn.addEventListener('click', () => openForm(data.honors.find((h) => String(h.id) === btn.closest('li').dataset.h))));
   }
 
+  // ---------- 200 games ----------
+  const NEEDS_LABEL = { year_unknown: 'Year unknown', unclear_entry: 'Unclear entry', no_bowler: 'No bowler matched', check_match: 'Check the match' };
+  const NEEDS_HELP = {
+    year_unknown: 'A real 200 game, but the old list only says which span of years (e.g. 1972–1979). Enter the year when it’s found.',
+    unclear_entry: 'The old list has something that isn’t a plain score. Read what was written, then enter the score or remove the entry.',
+    no_bowler: 'No single bowler matched the name or GG# on the old list. Pick who it is.',
+    check_match: 'Linked to a bowler, but the name on the old list is different (often a married or maiden name). Confirm it’s her or pick someone else.',
+  };
+  const g200When = (g) => (g.year ? String(g.year) : g.year_range ? `${esc(g.year_range)}, year unknown` : 'Year unknown');
+  // what the old list said, shown only when it matters (the entry needs a person)
+  const g200Raw = (g) => (g.needs_data && g.raw && String(g.raw) !== String(g.score) ? ` <span class="small muted">written “${esc(g.raw)}”</span>` : '');
+
+  function bowler200Html(data) {
+    const list = data.games200 || [];
+    return `<div class="card">
+      <div class="spread" style="margin-bottom:8px"><h3>200 games <span class="muted small">${data.bowler.games_200 || 0} counted</span></h3>
+        <button type="button" class="ghost small need-edit" id="g2add">+ Add a 200 game</button></div>
+      <div id="g2form"></div>
+      ${list.length ? `<div class="table-wrap"><table><thead><tr><th>Year</th><th>Site</th><th class="num">Score</th><th>Notes</th><th></th></tr></thead><tbody>
+        ${list.map((g) => `<tr data-g="${g.id}"><td>${g200When(g)}</td><td>${esc(g.site || '')}</td><td class="num"><b>${g.score ?? '—'}</b></td>
+          <td class="small">${g.needs_data ? `<a class="tag red" href="#/needs?reason=${g.needs_data}">${esc(NEEDS_LABEL[g.needs_data])}</a> ` : ''}${esc(g.note || '')}${g200Raw(g)}
+            <div class="muted">${esc(g.source || '')}</div></td>
+          <td class="need-edit" style="white-space:nowrap"><button type="button" class="ghost small g2edit">Edit</button></td></tr>`).join('')}
+        </tbody></table></div>` : '<p class="small muted">No 200 games on record.</p>'}
+      <p class="small muted" style="margin-top:8px">Her 200-game count is the number of games here (an unclear entry isn’t counted until it’s read). Adding a game with a year also adds that year to her years bowled.</p>
+    </div>`;
+  }
+  function g200FormHtml(g) {
+    return `<form id="g2f" class="card" style="background:var(--paper, #faf8ff);margin-bottom:10px">
+      ${g.needs_data ? `<div class="note"><b>${esc(NEEDS_LABEL[g.needs_data])}.</b> ${esc(NEEDS_HELP[g.needs_data])}${g.raw ? ` Old list: “${esc(g.raw)}”${g.list_name ? ` for ${esc(g.list_name)}` : ''}.` : ''}</div>` : ''}
+      <div class="grid">
+        <div class="field"><label for="g2y">Year</label><input id="g2y" name="year" type="number" value="${esc(g.year ?? '')}" placeholder="${esc(g.year_range || 'YYYY')}"></div>
+        <div class="field"><label for="g2s">Score</label><input id="g2s" name="score" type="number" min="200" max="300" value="${esc(g.score ?? '')}"></div>
+        <div class="field"><label for="g2site">Site</label><input id="g2site" name="site" value="${esc(g.site || '')}" placeholder="Host site"></div>
+        <div class="field span2"><label for="g2n">Note</label><input id="g2n" name="note" value="${esc(g.note || '')}"></div>
+      </div>
+      <div class="row"><button>${g.id ? (g.needs_data ? 'Save &amp; mark settled' : 'Save') : 'Add game'}</button>
+        ${g.id && g.needs_data ? '<button type="button" class="ghost" id="g2keep">Save, still needs data</button>' : ''}
+        <button type="button" class="ghost" id="g2cancel">Cancel</button>
+        ${g.id ? '<button type="button" class="ghost danger" id="g2del" style="margin-left:auto">Remove</button>' : ''}</div>
+    </form>`;
+  }
+  function wireBowler200(id, data) {
+    const box = $('#g200box');
+    if (!box) return;
+    const open = (g) => {
+      $('#g2form').innerHTML = g200FormHtml(g);
+      const read = () => { const f = $('#g2f'); return { bowler_id: Number(id), year: f.year.value, score: f.score.value, site: f.site.value, note: f.note.value }; };
+      const save = async (settled) => {
+        try {
+          if (g.id) await api(`games200/${g.id}`, { method: 'PUT', body: { ...read(), settled } });
+          else await api('games200', { method: 'POST', body: read() });
+          toast('Saved'); render();
+        } catch (err) { toast(err.message, true); }
+      };
+      $('#g2f').addEventListener('submit', (e) => { e.preventDefault(); save(!!g.needs_data || !g.id ? true : false); });
+      $('#g2cancel').addEventListener('click', () => { $('#g2form').innerHTML = ''; });
+      const keep = $('#g2keep'); if (keep) keep.addEventListener('click', () => save(false));
+      const del = $('#g2del');
+      if (del) del.addEventListener('click', async () => {
+        if (!confirm('Remove this 200 game from her record?')) return;
+        try { await api(`games200/${g.id}`, { method: 'DELETE' }); toast('Removed'); render(); } catch (err) { toast(err.message, true); }
+      });
+      $('#g2y').focus();
+    };
+    const add = $('#g2add'); if (add) add.addEventListener('click', () => open({}));
+    box.querySelectorAll('.g2edit').forEach((btn) => btn.addEventListener('click', () => open(data.games200.find((g) => String(g.id) === btn.closest('tr').dataset.g))));
+  }
+
+  async function games200Page() {
+    setNav('records');
+    const d = await api('games200');
+    const t = d.totals || {};
+    const needsBy = Object.fromEntries(d.needs.map((n) => [n.reason, n.n]));
+    const needsTotal = d.needs.reduce((a, n) => a + n.n, 0);
+    const maxN = Math.max(1, ...d.by_year.map((y) => y.games));
+    app.innerHTML = `
+      <div class="pagehead"><div class="title"><a class="crumb" href="#/records">← Records</a><h1>200 games</h1></div></div>
+      ${DISCLAIMER}
+      <div class="facts">
+        <div class="big"><span>200 games on record</span><b>${fmtNum(t.counted || 0)}</b></div>
+        <div><span>Members with one</span><b>${fmtNum(t.bowlers || 0)}</b></div>
+        <div><span>High game</span><b>${t.high ?? '—'}</b></div>
+        <div><span>300 games</span><b>${t.perfect || 0}</b></div>
+        <div><span>Need data</span><b>${fmtNum(needsTotal)}</b>${needsTotal ? ' <a class="tag red" href="#/needs">Open</a>' : ''}</div>
+      </div>
+      ${can('people') ? `<div class="card" id="g2import">
+        <h2 style="margin-bottom:6px">Load the old 200-game lists</h2>
+        <p class="small muted">Choose <b>games200.json</b> (made by <code>tools/clean_200_games.py</code> from the Word lists and the 200 GAMES Master spreadsheet). You’ll see what matches before anything is saved, and loading the same file again adds nothing.</p>
+        <div class="drop"><input type="file" id="g2file" accept=".json,application/json" aria-label="Choose games200.json"></div>
+        <div id="g2prev"></div>
+        ${d.last_import ? `<p class="small muted" style="margin-top:8px">Last import: ${esc(d.last_import.summary)} · ${esc(d.last_import.user_name)}, ${esc(d.last_import.at)} UTC</p>` : ''}
+      </div>` : ''}
+      <div class="split">
+        <div class="card"><h3 style="margin-bottom:8px">By tournament year</h3>
+          ${d.by_year.length ? `<div class="table-wrap scroll"><table><tbody>${d.by_year.map((y) => `<tr><td><a href="#/tournament/${y.year}">${y.year}</a></td><td class="small">${esc(y.site || '')}</td>
+            <td style="width:40%"><span class="bar" style="display:block;height:8px;border-radius:4px;background:var(--purple, #7b2cbf);width:${Math.round((y.games / maxN) * 100)}%"></span></td><td class="num"><b>${y.games}</b></td></tr>`).join('')}</tbody></table></div>` : '<p class="small muted">None yet.</p>'}
+          ${d.year_unknown_counted ? `<p class="small muted" style="margin-top:8px">Plus <b>${fmtNum(d.year_unknown_counted)}</b> games whose year isn’t known (the old 1972–1979 column). They count toward each member’s total and are listed under <a href="#/needs?reason=year_unknown">Needs data</a>.</p>` : ''}
+        </div>
+        <div class="card"><h3 style="margin-bottom:8px">Most 200 games</h3>
+          ${d.top.length ? `<table><tbody>${d.top.map((b, i) => `<tr><td class="muted">${i + 1}</td><td><a href="#/bowler/${b.id}">${esc(b.first_name)} ${esc(b.last_name)}</a> <span class="small muted">#${esc(b.gg_number ?? '?')} · ${esc(b.club || '')}</span></td><td class="num"><b>${b.games_200}</b></td></tr>`).join('')}</tbody></table>` : '<p class="small muted">None yet.</p>'}
+        </div>
+      </div>`;
+    const file = $('#g2file');
+    if (!file) return;
+    file.addEventListener('change', async () => {
+      const box = $('#g2prev');
+      const fl = file.files[0];
+      if (!fl) return;
+      let data;
+      try { data = JSON.parse(await fl.text()); } catch { return toast('That file isn’t readable JSON.', true); }
+      if (data.kind !== 'games200' || !Array.isArray(data.rows)) return toast('That doesn’t look like games200.json.', true);
+      box.innerHTML = '<p class="muted small">Checking every row against the records…</p>';
+      let p;
+      try { p = await api('games200/import?dry=1', { method: 'POST', body: { rows: data.rows } }); } catch (err) { box.innerHTML = ''; return toast(err.message, true); }
+      const sample = (k) => (p.samples[k] || []).map((x) => `${esc(x.name)}${x.gg ? ` #${x.gg}` : ''} · ${esc(x.year ?? '')} · “${esc(x.raw)}”`).join('<br>');
+      box.innerHTML = `<div class="card" style="margin-top:10px">
+        <h3>Ready to import</h3>
+        <table style="margin:8px 0"><tbody>
+          <tr><td>Rows in the file</td><td class="num"><b>${fmtNum(p.rows)}</b></td></tr>
+          ${p.already ? `<tr><td>Already imported (skipped)</td><td class="num">${fmtNum(p.already)}</td></tr>` : ''}
+          <tr><td>200 games</td><td class="num"><b>${fmtNum(p.games)}</b> for ${fmtNum(p.bowlers)} members</td></tr>
+          <tr><td>Settled: matched, with a year and score</td><td class="num">${fmtNum(p.settled)}</td></tr>
+          <tr><td>Years bowled it will add</td><td class="num">${fmtNum(p.new_years)}</td></tr>
+          ${Object.keys(NEEDS_LABEL).map((k) => `<tr><td>Needs data: ${NEEDS_LABEL[k]}${p.needs[k] ? `<details><summary class="small muted">Examples</summary><p class="small">${sample(k)}</p></details>` : ''}</td><td class="num">${fmtNum(p.needs[k])}</td></tr>`).join('')}
+        </tbody></table>
+        <p class="small muted">Entries that need data are still imported, flagged, and listed under Needs data so none get missed. Only a score adds a year bowled; a zero on the old lists never does.</p>
+        ${p.rows - p.already ? '<button type="button" id="g2go">Import</button>' : '<p><b>Everything in this file is already imported.</b></p>'}
+        <div id="g2prog" hidden><div class="progress"><span></span></div><p class="muted small" id="g2msg"></p></div>
+      </div>`;
+      const go = $('#g2go');
+      if (!go) return;
+      go.addEventListener('click', async () => {
+        go.disabled = true;
+        $('#g2prog').hidden = false;
+        const bar = $('#g2prog span'), msg = $('#g2msg');
+        const size = 400;
+        try {
+          for (let i = 0; i < data.rows.length; i += size) {
+            await api('games200/import', { method: 'POST', body: { rows: data.rows.slice(i, i + size) } });
+            const done = Math.min(data.rows.length, i + size);
+            bar.style.width = `${Math.round((done / data.rows.length) * 100)}%`;
+            msg.textContent = `${fmtNum(done)} of ${fmtNum(data.rows.length)} rows…`;
+          }
+          msg.textContent = 'Adding years bowled and counting…';
+          const r = await api('games200/import/finish', { method: 'POST', body: { file: fl.name } });
+          toast(`Imported: ${fmtNum(r.counted)} games counted, ${fmtNum(r.years_added)} years added`);
+          games200Page();
+        } catch (err) { toast(err.message, true); go.disabled = false; }
+      });
+    });
+  }
+
+  async function needsPage(query) {
+    setNav('records');
+    const reason = NEEDS_LABEL[query.get('reason')] ? query.get('reason') : '';
+    const q = query.get('q') || '';
+    const offset = Number(query.get('offset')) || 0;
+    const d = await api(`games200/needs?${new URLSearchParams({ reason, q, offset })}`);
+    const counts = Object.fromEntries(d.counts.map((c) => [c.reason, c.n]));
+    const all = d.counts.reduce((a, c) => a + c.n, 0);
+    const link = (o) => `#/needs?${new URLSearchParams({ reason, q, ...o })}`;
+    const candHtml = (g) => {
+      const ids = JSON.parse(g.candidates || '[]').filter((x) => d.candidates[x] && x !== g.bowler_id);
+      if (!ids.length) return '';
+      return `<div class="small" style="margin-top:6px">Might be: ${ids.map((x) => { const c = d.candidates[x]; return `<button type="button" class="ghost small npick" data-b="${c.id}" title="${esc(c.years ? 'Bowled ' + c.years : 'No years listed')}">${esc(c.first_name)} ${esc(c.last_name)}${c.previous_names ? ` (${esc(c.previous_names)})` : ''} #${esc(c.gg_number ?? '?')} · ${esc(c.club || 'no club')}${c.status === 'deceased' ? ' · deceased' : ''}</button>`; }).join(' ')}</div>`;
+    };
+    app.innerHTML = `
+      <div class="pagehead"><div class="title"><a class="crumb" href="#/records">← Records</a><h1>Needs data</h1><span class="muted small">${fmtNum(all)} entries</span></div></div>
+      ${DISCLAIMER}
+      <div class="tabs" role="tablist">
+        <a role="tab" class="${!reason ? 'on' : ''}" aria-selected="${!reason}" href="#/needs">All <span class="n">${fmtNum(all)}</span></a>
+        ${Object.keys(NEEDS_LABEL).map((k) => `<a role="tab" aria-selected="${reason === k}" href="#/needs?reason=${k}">${NEEDS_LABEL[k]} <span class="n ${counts[k] ? 'red' : ''}">${fmtNum(counts[k] || 0)}</span></a>`).join('')}
+      </div>
+      ${reason ? `<p class="small muted">${esc(NEEDS_HELP[reason])}</p>` : '<p class="small muted">Old 200-game entries that a person needs to settle. Nothing here is lost: games that are linked to a member still count toward her total while they wait.</p>'}
+      <form id="nq" class="row" style="margin:8px 0"><input name="q" value="${esc(q)}" placeholder="Name or GG# on the old list" style="max-width:320px" aria-label="Search"><button class="ghost">Search</button></form>
+      ${d.rows.length ? `<div class="table-wrap"><table><thead><tr><th>On the old list</th><th>Year</th><th class="num">Score</th><th>Linked to</th><th>Needs</th></tr></thead><tbody>
+        ${d.rows.map((g) => `<tr data-g="${g.id}"><td><b>${esc(g.list_name)}</b>${g.list_gg ? ` <span class="small muted">#${g.list_gg}</span>` : ''}<div class="small muted">${esc(g.list_club || '')} · ${esc(g.source)}</div></td>
+          <td>${g200When(g)}${g.site ? `<div class="small muted">${esc(g.site)}</div>` : ''}</td>
+          <td class="num"><b>${g.score ?? '—'}</b>${g200Raw(g)}</td>
+          <td>${g.bowler_id ? `<a href="#/bowler/${g.bowler_id}">${esc(g.first_name)} ${esc(g.last_name)}</a> <span class="small muted">#${esc(g.gg_number ?? '?')} · ${esc(g.club || '')}</span>` : '<span class="muted">Nobody yet</span>'}${candHtml(g)}</td>
+          <td><span class="tag ${g.needs_data === 'year_unknown' ? 'gold' : 'red'}">${esc(NEEDS_LABEL[g.needs_data])}</span>
+            <div class="need-edit" style="margin-top:6px"><button type="button" class="small nfix">Fix…</button>
+            ${g.needs_data === 'check_match' ? '<button type="button" class="ghost small nok">It’s her</button>' : ''}</div></td></tr>
+          <tr class="nform" data-for="${g.id}" hidden><td colspan="5"></td></tr>`).join('')}
+        </tbody></table></div>
+        <div class="row" style="justify-content:space-between;margin-top:8px"><span class="small muted">${fmtNum(offset + 1)}–${fmtNum(offset + d.rows.length)} of ${fmtNum(d.total)}</span>
+          <span class="row">${offset > 0 ? `<a class="btn ghost small" href="${link({ offset: Math.max(0, offset - 100) })}">← Previous</a>` : ''}${offset + d.rows.length < d.total ? `<a class="btn ghost small" href="${link({ offset: offset + 100 })}">Next →</a>` : ''}</span></div>`
+        : `<div class="card"><h2>All done ✳</h2><p class="muted">Nothing ${reason ? `under ${esc(NEEDS_LABEL[reason])} ` : ''}needs data right now.</p></div>`}`;
+    $('#nq').addEventListener('submit', (e) => { e.preventDefault(); location.hash = `#/needs?${new URLSearchParams({ reason, q: e.target.q.value.trim() })}`; });
+    const rowOf = (el) => d.rows.find((g) => String(g.id) === el.closest('tr').dataset.g);
+    const put = async (g, body, msg) => {
+      try { await api(`games200/${g.id}`, { method: 'PUT', body }); toast(msg); render(); } catch (err) { toast(err.message, true); }
+    };
+    $$('.npick').forEach((btn) => btn.addEventListener('click', () => {
+      const g = rowOf(btn);
+      if (!g.year || g.score == null) return openFix(g, Number(btn.dataset.b));
+      put(g, { bowler_id: Number(btn.dataset.b), settled: true }, 'Linked and settled');
+    }));
+    $$('.nok').forEach((btn) => btn.addEventListener('click', () => {
+      const g = rowOf(btn);
+      if (!g.year || g.score == null) return openFix(g, g.bowler_id);
+      put(g, { settled: true }, 'Confirmed');
+    }));
+    $$('.nfix').forEach((btn) => btn.addEventListener('click', () => openFix(rowOf(btn), g0(rowOf(btn)))));
+    function g0(g) { return g.bowler_id; }
+    function openFix(g, bowlerId) {
+      $$('tr.nform').forEach((tr) => { tr.hidden = true; tr.firstElementChild.innerHTML = ''; });
+      const tr = $(`tr.nform[data-for="${g.id}"]`);
+      tr.hidden = false;
+      let chosen = bowlerId || null;
+      const cell = tr.firstElementChild;
+      cell.innerHTML = `${g200FormHtml(g)}`;
+      const form = $('#g2f', cell);
+      form.insertAdjacentHTML('afterbegin', `<div class="field" style="max-width:520px"><label for="nwho">Bowler</label>
+        <div class="row"><span id="nchosen" class="small"></span><input id="nwho" placeholder="Search name or GG# to change" style="max-width:260px"></div><div id="nfound" class="small" style="margin-top:6px"></div></div>`);
+      const showChosen = (label) => { $('#nchosen', cell).innerHTML = chosen ? `<b>${label || 'Bowler #' + chosen}</b>` : '<span class="muted">Nobody picked</span>'; };
+      const firstLabel = chosen === g.bowler_id && g.bowler_id ? `${esc(g.first_name)} ${esc(g.last_name)} #${esc(g.gg_number ?? '?')}`
+        : chosen && d.candidates[chosen] ? `${esc(d.candidates[chosen].first_name)} ${esc(d.candidates[chosen].last_name)} #${esc(d.candidates[chosen].gg_number ?? '?')}` : '';
+      showChosen(firstLabel);
+      let timer;
+      $('#nwho', cell).addEventListener('input', (e) => {
+        clearTimeout(timer);
+        const qq = e.target.value.trim();
+        if (qq.length < 2) { $('#nfound', cell).innerHTML = ''; return; }
+        timer = setTimeout(async () => {
+          const res = await api(`bowlers?q=${encodeURIComponent(qq)}`);
+          $('#nfound', cell).innerHTML = res.bowlers.slice(0, 8).map((o) => `<button type="button" class="ghost small" data-b="${o.id}">${esc(fullName(o))} #${esc(o.gg_number ?? '?')} · ${esc(o.club || 'no club')}</button>`).join(' ') || '<span class="muted">No match.</span>';
+          $$('#nfound [data-b]', cell).forEach((b) => b.addEventListener('click', () => { chosen = Number(b.dataset.b); showChosen(esc(b.textContent)); $('#nfound', cell).innerHTML = ''; $('#nwho', cell).value = ''; }));
+        }, 300);
+      });
+      const read = () => ({ bowler_id: chosen, year: form.year.value, score: form.score.value, site: form.site.value, note: form.note.value });
+      form.addEventListener('submit', (e) => { e.preventDefault(); put(g, { ...read(), settled: true }, 'Settled'); });
+      const keep = $('#g2keep', cell); if (keep) keep.addEventListener('click', () => put(g, read(), 'Saved'));
+      $('#g2cancel', cell).addEventListener('click', () => { tr.hidden = true; cell.innerHTML = ''; });
+      const del = $('#g2del', cell);
+      if (del) del.addEventListener('click', async () => {
+        if (!confirm('Remove this entry? Use this when it isn’t a real 200 game (e.g. a duplicate).')) return;
+        try { await api(`games200/${g.id}`, { method: 'DELETE' }); toast('Removed'); render(); } catch (err) { toast(err.message, true); }
+      });
+    }
+  }
+
   // ---------- mailing lists ----------
   async function listsPage(query) {
     setNav('records');
@@ -1360,6 +1614,7 @@
     app.innerHTML = `
       <div class="pagehead"><div class="title"><a class="crumb" href="#/records">← Records</a><h1>${r.year} Annual report</h1></div>
         <div class="row"><label for="ry" class="small" style="margin:0">Tournament year</label><select id="ry" style="width:auto">${Array.from({ length: 30 }, (_, i) => r.latest_year + 1 - i).map((y) => `<option${y === r.year ? ' selected' : ''}>${y}</option>`).join('')}</select>${printBtn}</div></div>
+      ${DISCLAIMER}
       <div class="facts">
         <div class="big"><span>Bowled the ${r.year} tournament</span><b>${fmtNum(t.bowled)}</b>${change != null ? ` <span class="tag ${change >= 0 ? 'green' : 'red'}">${change >= 0 ? '+' : ''}${change} vs ${r.year - 1}</span>` : ''}</div>
         <div><span>First-time bowlers</span><b>${t.first_timers.length}</b></div>

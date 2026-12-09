@@ -239,3 +239,13 @@ body:not(.can-people) .need-people{display:none!important}
   th{position:static}
 }
 .nav-n[hidden]{display:none}
+
+/* 200 games, Needs data, records disclaimer */
+.disclaimer{border:1px dashed var(--border-strong);background:var(--lav-light);border-radius:6px;padding:7px 12px;margin:0 0 12px;font-size:13.5px;color:var(--muted)}
+.disclaimer b{color:var(--ink)}
+.chip.from200{background:var(--purple);color:#fff}
+.chip.from200 button{color:#fff}
+.tabs a{display:inline-block;border-bottom:3px solid transparent;color:var(--muted);padding:7px 14px 6px;font-size:14.5px;text-decoration:none;white-space:nowrap}
+.tabs a:hover{background:var(--lav-light);color:var(--ink)}
+.tabs a[aria-selected=true]{color:var(--purple);border-bottom-color:var(--purple)}
+tr.nform>td{background:var(--lav-light)}
