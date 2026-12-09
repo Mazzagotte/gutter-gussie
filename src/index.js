@@ -6,7 +6,7 @@
 // password, the person must change it at first sign-in, sessions live in an HttpOnly cookie
 // (only a hash of the token is stored), and repeated failed sign-ins lock that name out for 15 minutes.
 
-import { buildIndex, matchName, explain } from './names.js';
+import { buildIndex, matchName, matchList, explain, aliasKey, parseListName, profile } from './names.js';
 
 const PAGE_SIZE = 50;
 
@@ -346,6 +346,7 @@ async function route(request, env, url) {
     const id = toId(b);
     if (!c && method === 'GET') return json(await getBowler(db, id));
     if (!c && method === 'PUT') return json(await saveBowler(db, id, await body(request), ctx));
+    if (c === 'previous-name' && method === 'POST') return json(await addPreviousName(db, ctx, id, await body(request)));
   }
 
   if (a === 'tournaments') {
@@ -869,6 +870,7 @@ async function addResults(db, year, data, ctx, opts = {}) {
   if (rows.length > 2000) throw new HttpError(400, 'Too many rows in one upload.');
   const stmts = [db.prepare('INSERT OR IGNORE INTO tournaments (year) VALUES (?)').bind(year)];
   let saved = 0, parked = 0;
+  const remember = [];
   for (const row of rows) {
     const vals = resultValues(row);
     if (row.bowler_id) {
@@ -879,6 +881,7 @@ async function addResults(db, year, data, ctx, opts = {}) {
            event3 = excluded.event3, total = excluded.total, placing = excluded.placing, award = excluded.award`
       ).bind(id, year, ...vals));
       stmts.push(db.prepare('INSERT OR IGNORE INTO bowler_years (bowler_id, year) VALUES (?, ?)').bind(id, year));
+      if (row.name && row.picked) remember.push([row.name, id]);
       saved++;
     } else if (row.name) {
       stmts.push(db.prepare(
@@ -888,6 +891,7 @@ async function addResults(db, year, data, ctx, opts = {}) {
     }
   }
   if (stmts.length > 1) await db.batch(stmts);
+  for (const [name, id] of remember.slice(0, 200)) await rememberName(db, name, id, `${year} standings`, ctx);
   if (ctx && !opts.quiet) {
     await log(db, ctx, 'scores.upload', 'tournament', year,
       `Saved ${saved} score${saved === 1 ? '' : 's'} to ${year}${parked ? `; ${parked} left without a bowler` : ''}${data.file ? ` from ${String(data.file).slice(0, 80)}` : ''}`);
@@ -930,27 +934,68 @@ async function resolveUnmatched(db, id, data, ctx) {
   if (!b) throw new HttpError(404, 'Bowler not found.');
   await addResults(db, u.year, { rows: [{ bowler_id: bowlerId, event1: u.event1, event2: u.event2, event3: u.event3, total: u.total }] }, ctx, { quiet: true });
   await db.prepare('DELETE FROM unmatched_results WHERE id = ?').bind(id).run();
+  const mem = await rememberName(db, u.name, bowlerId, `${u.year} scores`, ctx);
   if (ctx) await log(db, ctx, 'scores.match', 'bowler', bowlerId,
     `Gave the ${u.year} score for “${u.name}” (total ${u.total ?? '—'}) to ${b.first_name} ${b.last_name}${b.gg_number ? ` #${b.gg_number}` : ''}`);
-  return { ok: true };
+  return { ok: true, suggest_previous: mem.suggest_previous || null };
 }
 
 // ---------- name matching (see src/names.js) ----------
 
 // Every member, scored by src/names.js. Loaded once per request.
+// Years bowled come from everything that proves she was there: the years list, scores, 200 games and titles.
 async function loadNameIndex(db) {
-  const [b, y] = await db.batch([
+  const [b, y, r, al] = await db.batch([
     db.prepare(`SELECT b.id, b.gg_number, b.first_name, b.last_name, b.previous_names, b.status, b.deceased_date, b.qualified_date,
                        b.email, c.name AS club FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id`),
-    db.prepare('SELECT bowler_id, year FROM bowler_years'),
+    db.prepare(`SELECT bowler_id, year FROM bowler_years
+                UNION SELECT bowler_id, year FROM results
+                UNION SELECT bowler_id, year FROM game_200s WHERE bowler_id IS NOT NULL AND year IS NOT NULL AND score IS NOT NULL
+                UNION SELECT bowler_id, year FROM honors WHERE bowler_id IS NOT NULL AND year IS NOT NULL AND kind IN ('champion', 'game', 'series')`),
+    db.prepare('SELECT bowler_id, year, event1, event2, event3, total FROM results'),
+    db.prepare('SELECT alias_key, bowler_id, alias FROM name_aliases'),
   ]);
-  const years = new Map();
-  for (const r of y.results) { if (!years.has(r.bowler_id)) years.set(r.bowler_id, []); years.get(r.bowler_id).push(r.year); }
-  const people = b.results.map((p) => ({ ...p, years: years.get(p.id) || [] }));
-  const index = buildIndex(people);
-  index.byId = new Map(index.all.map((p) => [p.id, p]));
-  return index;
+  const years = new Map(), results = new Map();
+  for (const x of y.results) { if (!years.has(x.bowler_id)) years.set(x.bowler_id, []); years.get(x.bowler_id).push(x.year); }
+  for (const x of r.results) { if (!results.has(x.bowler_id)) results.set(x.bowler_id, {}); results.get(x.bowler_id)[x.year] = x; }
+  const people = b.results.map((p) => ({ ...p, years: years.get(p.id) || [], results: results.get(p.id) || {} }));
+  return buildIndex(people, al.results);
 }
+
+// A person linked a list name to a member: remember it, unless it's already just her own name.
+// Returns { remembered, suggest_previous } where suggest_previous is a last name from the list that isn't one of hers
+// (the screen offers to add it as a previous name).
+async function rememberName(db, rawName, bowlerId, source, ctx) {
+  const key = aliasKey(rawName);
+  if (!key || !bowlerId) return { remembered: false };
+  const b = await db.prepare('SELECT id, first_name, last_name, previous_names FROM bowlers WHERE id = ?').bind(bowlerId).first();
+  if (!b) return { remembered: false };
+  const p = profile(b);
+  const q = parseListName(rawName);
+  const lastOk = [...q.lasts].some((l) => p.current.has(l) || p.previous.has(l));
+  const firstOk = [...q.firsts].some((f) => p.firsts.has(f));
+  const lastWord = String(rawName).includes(',') ? String(rawName).split(',')[0] : String(rawName).trim().split(/\s+/).slice(1).join(' ');
+  const suggest = !lastOk && lastWord.replace(/\([^)]*\)/g, '').trim() ? lastWord.replace(/\([^)]*\)/g, '').trim() : '';
+  if (lastOk && firstOk) return { remembered: false };
+  await db.prepare('INSERT OR IGNORE INTO name_aliases (alias_key, alias, bowler_id, source, created_by) VALUES (?, ?, ?, ?, ?)')
+    .bind(key, clip(String(rawName).trim(), 120), bowlerId, clip(source, 60), ctx ? ctx.name : '').run();
+  return { remembered: true, suggest_previous: suggest ? { bowler_id: b.id, name: `${b.first_name} ${b.last_name}`, previous: suggest } : null };
+}
+
+// "Add Son as a previous name for Kym Lewis?"
+async function addPreviousName(db, ctx, bowlerId, data) {
+  const name = clip(String(data.previous || '').trim(), 60);
+  if (!name) throw new HttpError(400, 'Enter the previous name.');
+  const b = await db.prepare('SELECT id, first_name, last_name, previous_names FROM bowlers WHERE id = ?').bind(bowlerId).first();
+  if (!b) throw new HttpError(404, 'Bowler not found.');
+  const list = String(b.previous_names || '').split(',').map((x) => x.trim()).filter(Boolean);
+  if (list.some((x) => x.toLowerCase() === name.toLowerCase()) || b.last_name.toLowerCase() === name.toLowerCase()) return { ok: true, previous_names: list.join(', ') };
+  list.push(name);
+  await db.prepare("UPDATE bowlers SET previous_names = ?, updated_at = datetime('now') WHERE id = ?").bind(list.join(', '), bowlerId).run();
+  await log(db, ctx, 'bowler.update', 'bowler', bowlerId, `${b.first_name} ${b.last_name}: previous names → ${list.join(', ')}`);
+  return { ok: true, previous_names: list.join(', ') };
+}
+
 // the fields the review screens show for a bowler
 const brief = (p) => (p ? { id: p.id, first_name: p.first_name, last_name: p.last_name, gg_number: p.gg_number, status: p.status, club: p.club } : null);
 
@@ -961,16 +1006,18 @@ async function matchNames(db, data) {
   const ggs = Array.isArray(data.ggs) ? data.ggs.map((g) => intOrNull(g)) : [];
   const clubs = Array.isArray(data.clubs) ? data.clubs.map((c) => String(c || '')) : [];
   const year = intOrNull(data.year);
+  const events = Array.isArray(data.events) ? data.events : [];
   const index = await loadNameIndex(db);
+  const list = matchList(index, names.map((name, i) => ({ name, ctx: { year, gg: ggs[i] ?? null, club: clubs[i] || '', events: events[i] || null } })));
   return names.map((name, i) => {
-    const m = matchName(index, name, { year, gg: ggs[i] ?? null, club: clubs[i] || '' });
+    const m = list[i];
     const why = Object.fromEntries(m.candidates.map((c) => [c.id, explain(c)]));
     const match = m.match_id ? { ...brief(index.byId.get(m.match_id)), why: explain(m) } : null;
     return {
       name,
       match,
       confidence: m.confidence,
-      check: m.confidence === 'likely' ? explain(m) : '',
+      check: m.confidence === 'likely' || m.warn.some((w) => /already matched|duplicate row/.test(w)) ? explain(m) : '',
       by: match && m.reasons.includes('GG# matches') ? 'GG#' : undefined,
       candidates: m.candidates.filter((c) => c.id !== m.match_id).map((c) => ({ ...brief(index.byId.get(c.id)), why: why[c.id] })),
     };
@@ -1116,7 +1163,7 @@ async function cleanupNext(db, params) {
     if (!u) return { done: true, left: left.n };
     // score everyone again with the current matcher (new bowlers may have been added since the upload),
     // and keep anyone picked as a candidate back then
-    const m = matchName(await loadNameIndex(db), u.name, { year: u.year });
+    const m = matchName(await loadNameIndex(db), u.name, { year: u.year, events: { event1: u.event1, event2: u.event2, event3: u.event3, total: u.total, otherScoresCount: true } });
     const score = new Map(m.candidates.map((c) => [c.id, c]));
     const ids = [...new Set([...m.candidates.map((c) => c.id), ...JSON.parse(u.candidates || '[]')])].slice(0, 15);
     const people = (await bowlerCards(db, ids)).map((p) => {
@@ -1190,6 +1237,7 @@ async function mergeBowlers(db, data, ctx) {
     db.prepare('UPDATE game_200s SET bowler_id = ? WHERE bowler_id = ?').bind(keep, remove),
     db.prepare('UPDATE OR IGNORE results SET bowler_id = ? WHERE bowler_id = ?').bind(keep, remove),
     db.prepare('UPDATE honors SET bowler_id = ? WHERE bowler_id = ?').bind(keep, remove),
+    db.prepare('UPDATE OR IGNORE name_aliases SET bowler_id = ? WHERE bowler_id = ?').bind(keep, remove),
     db.prepare('DELETE FROM results WHERE bowler_id = ?').bind(remove),
     db.prepare('DELETE FROM bowler_years WHERE bowler_id = ?').bind(remove),
     db.prepare('DELETE FROM not_duplicates WHERE bowler_a = ? OR bowler_b = ?').bind(remove, remove),
@@ -1717,10 +1765,12 @@ async function saveHonor(db, ctx, id, data) {
   }
   const who = bowlerId ? await db.prepare('SELECT first_name, last_name FROM bowlers WHERE id = ?').bind(bowlerId).first() : null;
   const whoName = who ? `${who.first_name} ${who.last_name}` : name;
+  let mem = {};
+  if (before && before.name && bowlerId && (before.bowler_id !== bowlerId || before.match_note)) mem = await rememberName(db, before.name, bowlerId, `${v.year || ''} honor`.trim(), ctx);
   const what = [HONOR_KINDS[kind], v.title, v.score != null ? v.score : '', v.year].filter((x) => x !== '' && x != null).join(', ');
   if (bowlerId) await log(db, ctx, before ? 'honor.update' : 'honor.add', 'bowler', bowlerId, `${whoName}: ${before ? (before.bowler_id ? 'updated' : 'linked') : 'added'} honor (${what})`);
   else await log(db, ctx, before ? 'honor.update' : 'honor.add', 'honor', id, `${before ? 'Updated' : 'Added'} honor for ${whoName} (${what})`);
-  return db.prepare('SELECT * FROM honors WHERE id = ?').bind(id).first();
+  return { ...(await db.prepare('SELECT * FROM honors WHERE id = ?').bind(id).first()), suggest_previous: mem.suggest_previous || null };
 }
 
 async function deleteHonor(db, ctx, id) {
@@ -1878,10 +1928,12 @@ async function importPublicHonors(env, ctx) {
 
   // names go through the shared matcher (src/names.js). Champions also use the year: she should have been a
   // member then, and having bowled that year helps. Close-but-not-exact matches are linked with a note to check.
+  // All Events scores are checked against her scratch total that year; a doubles partner who matched
+  // lends her club to the other partner.
   const index = await loadNameIndex(db);
-  function match(full, place, year) {
-    const m = matchName(index, full, { club: place, year: year || null });
-    return m.match_id ? { id: m.match_id, note: m.confidence === 'likely' ? explain(m) : '' } : { id: null, note: '' };
+  function match(full, place, year, extra = {}) {
+    const m = matchName(index, full, { club: place, year: year || null, ...extra });
+    return m.match_id ? { id: m.match_id, sure: m.confidence === 'sure', note: m.confidence === 'likely' ? explain(m) : '' } : { id: null, sure: false, note: '' };
   }
 
   const EV = { singles: 'Singles', doubles: 'Doubles', ae_scratch: 'All Events Scratch', ae_hdcp: 'All Events Handicap' };
@@ -1895,10 +1947,21 @@ async function importPublicHonors(env, ctx) {
   for (const t of champ.titles || []) {
     if (t.event === 'team' || !Array.isArray(t.names)) { teams++; continue; }
     const label = `${EV[t.event] || t.event}, Division ${t.div}${t.tie ? ' (tie)' : ''}`;
+    const assocOf = (i) => t.assocs && (t.assocs.length === t.names.length ? t.assocs[i] : t.assocs[0]);
+    const score = ['ae_scratch', 'ae_hdcp'].includes(t.event) && t.score != null ? { kind: t.event, value: t.score } : null;
+    const found = t.names.map((nm, i) => match(nm, assocOf(i), t.year, score ? { score } : {}));
+    if (t.event === 'doubles') {
+      found.forEach((f, i) => {
+        if (f.sure) return;
+        const mate = found.find((g, j) => j !== i && g.sure);
+        const mateClub = mate && index.byId.get(mate.id)?.club;
+        if (mateClub) found[i] = match(t.names[i], assocOf(i), t.year, { partnerClub: mateClub });
+      });
+    }
     t.names.forEach((nm, i) => {
-      const assoc = t.assocs && (t.assocs.length === t.names.length ? t.assocs[i] : t.assocs[0]);
+      const assoc = assocOf(i);
       const partner = t.event === 'doubles' ? t.names.filter((_, j) => j !== i).join(', ') : '';
-      const mm = match(nm, assoc, t.year);
+      const mm = found[i];
       rows.push({ bowler_id: mm.id, match_note: mm.note, name: nm, kind: 'champion', year: t.year, title: label, score: t.score ?? null,
         detail: [assoc, partner && `with ${partner}`].filter(Boolean).join(' · ') });
     });
@@ -2132,6 +2195,8 @@ async function update200(db, ctx, id, data) {
     .bind(v.bowler_id, v.year, v.score, v.site, v.note, needs, id).run();
   const yearAdded = !needs ? await addYearFrom200(db, v.bowler_id, v.year) : false;
   await recount200(db, [before.bowler_id, v.bowler_id]);
+  const mem = v.bowler_id && before.list_name && (before.bowler_id !== v.bowler_id || before.needs_data === 'check_match')
+    ? await rememberName(db, before.list_name, v.bowler_id, '200-game list', ctx) : {};
   const after = { ...before, ...v, needs_data: needs };
   const who = await bowlerLabel(db, v.bowler_id) || before.list_name;
   const parts = [];
@@ -2145,7 +2210,7 @@ async function update200(db, ctx, id, data) {
   const summary = `${who}: 200 game ${describe200(after)}: ${parts.join('; ') || 'saved'}`;
   for (const bid of new Set([before.bowler_id, v.bowler_id].filter(Boolean))) await log(db, ctx, 'games200.update', 'bowler', bid, summary);
   if (!before.bowler_id && !v.bowler_id) await log(db, ctx, 'games200.update', 'game200', id, summary);
-  return db.prepare('SELECT * FROM game_200s WHERE id = ?').bind(id).first();
+  return { ...(await db.prepare('SELECT * FROM game_200s WHERE id = ?').bind(id).first()), suggest_previous: mem.suggest_previous || null };
 }
 
 async function delete200(db, ctx, id) {

@@ -72,6 +72,16 @@
   }
 
   let toastTimer;
+  // After a hand match where the list used a last name she isn't known by: offer to add it as a previous name,
+  // so that name finds her everywhere (search, every import), not just this exact spelling.
+  async function offerPrevious(res) {
+    const sp = res && res.suggest_previous;
+    if (!sp || !sp.previous) return;
+    if (!confirm(`The list says “${sp.previous}”. Add ${sp.previous} as a previous name for ${sp.name}?`)) return;
+    try { await api(`bowlers/${sp.bowler_id}/previous-name`, { method: 'POST', body: { previous: sp.previous } }); toast(`Added ${sp.previous} as a previous name`); }
+    catch (err) { toast(err.message, true); }
+  }
+
   function toast(msg, isError = false) {
     const t = document.getElementById('toast');
     t.textContent = msg;
@@ -1193,7 +1203,7 @@
       $('#hcancel').addEventListener('click', () => { $('#hbox').innerHTML = ''; });
       $('#hf').addEventListener('submit', async (e) => {
         e.preventDefault();
-        try { await api(h.id ? `honors/${h.id}` : 'honors', { method: h.id ? 'PUT' : 'POST', body: f.read() }); toast('Saved'); render(); } catch (err) { toast(err.message, true); }
+        try { const res = await api(h.id ? `honors/${h.id}` : 'honors', { method: h.id ? 'PUT' : 'POST', body: f.read() }); toast('Saved'); await offerPrevious(res); render(); } catch (err) { toast(err.message, true); }
       });
       const del = $('#hdel');
       if (del) del.addEventListener('click', async () => { if (!confirm('Remove this honor?')) return; try { await api(`honors/${h.id}`, { method: 'DELETE' }); toast('Removed'); render(); } catch (err) { toast(err.message, true); } });
@@ -1259,7 +1269,7 @@
       $('#hcancel').addEventListener('click', () => { $('#bhbox').innerHTML = ''; });
       $('#hf').addEventListener('submit', async (e) => {
         e.preventDefault();
-        try { await api(h.id ? `honors/${h.id}` : 'honors', { method: h.id ? 'PUT' : 'POST', body: f.read(Number(id)) }); toast('Saved'); render(); } catch (err) { toast(err.message, true); }
+        try { const res = await api(h.id ? `honors/${h.id}` : 'honors', { method: h.id ? 'PUT' : 'POST', body: f.read(Number(id)) }); toast('Saved'); await offerPrevious(res); render(); } catch (err) { toast(err.message, true); }
       });
       const del = $('#hdel');
       if (del) del.addEventListener('click', async () => { if (!confirm('Remove this honor?')) return; try { await api(`honors/${h.id}`, { method: 'DELETE' }); render(); } catch (err) { toast(err.message, true); } });
@@ -1319,7 +1329,7 @@
       const read = () => { const f = $('#g2f'); return { bowler_id: Number(id), year: f.year.value, score: f.score.value, site: f.site.value, note: f.note.value }; };
       const save = async (settled) => {
         try {
-          if (g.id) await api(`games200/${g.id}`, { method: 'PUT', body: { ...read(), settled } });
+          if (g.id) await offerPrevious(await api(`games200/${g.id}`, { method: 'PUT', body: { ...read(), settled } }));
           else await api('games200', { method: 'POST', body: read() });
           toast('Saved'); render();
         } catch (err) { toast(err.message, true); }
@@ -1461,7 +1471,7 @@
     $('#nq').addEventListener('submit', (e) => { e.preventDefault(); location.hash = `#/needs?${new URLSearchParams({ reason, q: e.target.q.value.trim() })}`; });
     const rowOf = (el) => d.rows.find((g) => String(g.id) === el.closest('tr').dataset.g);
     const put = async (g, body, msg) => {
-      try { await api(`games200/${g.id}`, { method: 'PUT', body }); toast(msg); render(); } catch (err) { toast(err.message, true); }
+      try { const res = await api(`games200/${g.id}`, { method: 'PUT', body }); toast(msg); await offerPrevious(res); render(); } catch (err) { toast(err.message, true); }
     };
     $$('.npick').forEach((btn) => btn.addEventListener('click', () => {
       const g = rowOf(btn);
@@ -1830,7 +1840,7 @@
             <button type="button" class="danger small" id="drop">Remove this score</button></div></div>
       </div>`;
     const assign = async (bid) => {
-      try { await api(`unmatched/${u.id}/resolve`, { method: 'POST', body: { bowler_id: Number(bid) } }); toast('Score added'); goQueue('unmatched', d.cursor); } catch (err) { toast(err.message, true); }
+      try { const res = await api(`unmatched/${u.id}/resolve`, { method: 'POST', body: { bowler_id: Number(bid) } }); toast('Score added'); await offerPrevious(res); goQueue('unmatched', d.cursor); } catch (err) { toast(err.message, true); }
     };
     $('#q-skip').addEventListener('click', () => goQueue('unmatched', d.cursor));
     $$('tr[data-p] .pickher').forEach((btn) => btn.addEventListener('click', () => assign(btn.closest('tr').dataset.p)));
@@ -1973,7 +1983,7 @@
     $$('tr[data-u]').forEach((tr) => {
       const uid = tr.dataset.u;
       const resolve = async (bid) => {
-        try { await api(`unmatched/${uid}/resolve`, { method: 'POST', body: { bowler_id: Number(bid) } }); toast('Score added to bowler'); render(); } catch (err) { toast(err.message, true); }
+        try { const res = await api(`unmatched/${uid}/resolve`, { method: 'POST', body: { bowler_id: Number(bid) } }); toast('Score added to bowler'); await offerPrevious(res); render(); } catch (err) { toast(err.message, true); }
       };
       tr.querySelectorAll('.pick').forEach((btn) => btn.addEventListener('click', () => resolve(btn.dataset.b)));
       tr.querySelector('.dismiss').addEventListener('click', async () => {
@@ -2052,7 +2062,8 @@
         event3: col.e3 >= 0 ? num(r[col.e3]) : null, total: col.total >= 0 ? num(r[col.total]) : null,
       })).filter((x) => x.name && !/^name$/i.test(x.name));
       if (!items.length) throw new Error('No bowlers found in that file.');
-      const matches = await api('match', { method: 'POST', body: { year, names: items.map((x) => x.name), ggs: items.map((x) => x.gg), clubs: items.map((x) => x.club) } });
+      const matches = await api('match', { method: 'POST', body: { year, names: items.map((x) => x.name), ggs: items.map((x) => x.gg), clubs: items.map((x) => x.club),
+        events: items.map((x) => ({ event1: x.event1, event2: x.event2, event3: x.event3, total: x.total })) } });
       items.forEach((x, i) => { x.match = matches[i].match; x.candidates = matches[i].candidates; x.by = matches[i].by; x.check = matches[i].check; });
       drawPreview(year, items, sheetName);
     } catch (err) {
@@ -2069,7 +2080,7 @@
         <span><span class="tag green">${matched - toCheck} matched</span>${toCheck ? `<span class="tag gold">${toCheck} to double-check</span>` : ''}<span class="tag red">${items.length - matched} need a pick</span></span></div>
       <p class="muted small">Gold rows were matched on a close spelling, nickname-like name or GG# alone: the reason is under the name. Pick someone else if it’s wrong. Rows left without a bowler are kept under “Without a bowler” so they aren’t lost.</p>
       <div class="table-wrap scroll"><table><thead><tr><th>Name in file</th><th class="num">E1</th><th class="num">E2</th><th class="num">E3</th><th class="num">Total</th><th>Bowler</th></tr></thead><tbody>
-      ${items.map((x, i) => `<tr${x.match && x.check ? ' style="background:#fdf6e3"' : ''}><td>${esc(x.name)}${x.gg ? ` <span class="muted small">#${x.gg}</span>` : ''}${x.match && x.check ? `<div class="small muted">Check: ${esc(x.check)}</div>` : ''}</td>
+      ${items.map((x, i) => `<tr${x.match && x.check ? ' style="background:#fdf6e3"' : ''}><td>${esc(x.name)}${x.gg ? ` <span class="muted small">#${x.gg}</span>` : ''}${x.check ? `<div class="small muted">Check: ${esc(x.check)}</div>` : ''}</td>
         <td class="num">${x.event1 ?? ''}</td><td class="num">${x.event2 ?? ''}</td><td class="num">${x.event3 ?? ''}</td><td class="num"><b>${x.total ?? ''}</b></td>
         <td><select data-i="${i}">
           <option value="">— Not matched —</option>
@@ -2088,7 +2099,9 @@
       const rows = items.map((x) => {
         const id = x.chosen !== undefined ? x.chosen : x.match && x.match.id;
         const base = { event1: x.event1, event2: x.event2, event3: x.event3, total: x.total };
-        return id ? { bowler_id: id, ...base } : { name: x.name, candidates: (x.candidates || []).map((c) => c.id), ...base };
+        // picked: a person chose her, or confirmed a match marked to check, so the name is remembered for next time
+        const picked = x.chosen !== undefined || !!x.check;
+        return id ? { bowler_id: id, name: x.name, picked, ...base } : { name: x.name, candidates: (x.candidates || []).map((c) => c.id), ...base };
       });
       try {
         const res = await api(`tournaments/${year}/results`, { method: 'POST', body: { rows } });

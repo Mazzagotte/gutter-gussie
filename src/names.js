@@ -101,15 +101,18 @@ export function parseListName(raw) {
   else if (comma.length > 2) s = comma.join(' ');
   const words = normName(s).split(' ').filter((w) => w && w !== '-' && !SUFFIX.has(w));
   const altWords = new Set(alts.flatMap((a) => normName(a).split(' ')).filter((w) => w.length > 1));
-  if (words.length === 0) return { raw: String(raw || ''), first: '', firsts: new Set(), lasts: new Set(), altWords, initial: false };
-  if (words.length === 1) return { raw: String(raw || ''), first: '', firsts: new Set(), lasts: pieces(words[0]), altWords, initial: false };
+  if (words.length === 0) return { raw: String(raw || ''), first: '', firsts: new Set(), lasts: new Set(), altWords, initial: false, key: '' };
+  if (words.length === 1) return { raw: String(raw || ''), first: '', firsts: new Set(), lasts: pieces(words[0]), altWords, initial: false, key: '' };
   const first = words[0];
   const firsts = new Set([first]);
   const lasts = new Set();
   for (const p of pieces(words.slice(1).join(' '))) lasts.add(p);
   if (words.length >= 3) firsts.add(`${words[0]} ${words[1]}`); // "Mary Ann"
-  return { raw: String(raw || ''), first, firsts, lasts, altWords, initial: first.length === 1 };
+  const key = first.length > 1 ? `${first} ${words.slice(1).join(' ')}` : '';
+  return { raw: String(raw || ''), first, firsts, lasts, altWords, initial: first.length === 1, key };
 }
+// the key a remembered name is stored under: "STRAND, KELSEY" and "Kelsey Strand" share one
+export const aliasKey = (raw) => parseListName(raw).key;
 
 const yearOf = (d) => { const m = String(d || '').match(/(\d{4})/); return m ? Number(m[1]) : null; };
 export const clubKey = (c) => normName(c).replace(/\b(co|county|lanes|bowl|bowling|club)\b/g, '').replace(/\s+/g, ' ').trim();
@@ -137,14 +140,25 @@ export function profile(p) {
     surnameSounds: new Map([...current, ...previous].filter((w) => w.length >= 3).map((w) => [soundKey(w), w])),
     clubKey: clubKey(p.club),
     yearsSet: new Set((p.years || []).map(Number)),
+    lastYear: (p.years || []).length ? Math.max(...p.years.map(Number)) : null,
+    results: p.results || {}, // { 2024: { event1, event2, event3, total } }
+    statusWord: String(p.status || '').toLowerCase(),
     qualifiedYear: yearOf(p.qualified_date),
     deceasedYear: yearOf(p.deceased_date),
   };
 }
 
 // Build once per request: all members, indexed so a name only gets scored against plausible people.
-export function buildIndex(people) {
+// aliases: [{ alias_key, bowler_id, alias }] names a person linked by hand before
+export function buildIndex(people, aliases = []) {
   const all = people.map(profile);
+  const byId = new Map(all.map((p) => [p.id, p]));
+  const remembered = new Map();
+  for (const a of aliases) {
+    if (!a.alias_key || !byId.has(a.bowler_id)) continue;
+    if (!remembered.has(a.alias_key)) remembered.set(a.alias_key, new Map());
+    remembered.get(a.alias_key).set(a.bowler_id, a.alias || a.alias_key);
+  }
   const bySurname = new Map(), bySound = new Map(), byGg = new Map(), byLen = new Map();
   const add = (m, k, p) => { if (!k) return; if (!m.has(k)) m.set(k, new Set()); m.get(k).add(p); };
   for (const p of all) {
@@ -155,7 +169,7 @@ export function buildIndex(people) {
     for (const k of p.surnameSounds.keys()) add(bySound, k, p);
     if (p.gg_number != null) add(byGg, Number(p.gg_number), p);
   }
-  return { all, bySurname, bySound, byGg, byLen };
+  return { all, byId, bySurname, bySound, byGg, byLen, remembered };
 }
 
 function lookup(index, q, gg) {
@@ -172,6 +186,7 @@ function lookup(index, q, gg) {
     }
   }
   if (gg != null) take(index.byGg.get(Number(gg)));
+  for (const id of (q.key && index.remembered.get(q.key)?.keys()) || []) out.add(index.byId.get(id));
   return [...out];
 }
 
@@ -211,14 +226,26 @@ function scoreFirst(q, p) {
 
 const cap = (s) => String(s).replace(/(^|[\s-])([a-z])/g, (_, a, b) => a + b.toUpperCase());
 
-// Score one person. ctx: { year, club, gg }
+const fmt = (n) => Number(n).toLocaleString('en-US');
+const clubFits = (a, b) => a && b && (a === b || a.includes(b) || b.includes(a));
+
+// Score one person. ctx:
+//   year, club, gg                 from the list
+//   partnerClub                    club of a doubles partner who is already matched
+//   score: { kind, value }         a champion score: 'ae_scratch' must equal her scratch total that year;
+//                                  'ae_hdcp' must be her scratch total + 9 × a handicap
+//   events: { event1, event2, event3, total, otherScoresCount }  scores from a standings row
+//   remembered: Map(id → alias)    people this exact name was linked to by hand before
 export function scorePerson(q, p, ctx = {}) {
   const reasons = [];
   const warn = [];
   let pts = 0;
+  let proof = false; // scores or a remembered link: strong enough to settle a close spelling
   const ggMatch = ctx.gg != null && p.gg_number != null && Number(ctx.gg) === Number(p.gg_number);
   if (ggMatch) { pts += 100; reasons.push('GG# matches'); }
   else if (ctx.gg != null && p.gg_number != null) { pts -= 15; warn.push(`Different GG# (#${p.gg_number})`); }
+  const remembered = ctx.remembered && ctx.remembered.get(p.id);
+  if (remembered) { pts += 50; proof = true; reasons.push(`Linked to her by hand before (“${remembered}”)`); }
   const last = scoreLast(q, p);
   const first = scoreFirst(q, p);
   pts += last.pts + first.pts;
@@ -226,9 +253,11 @@ export function scorePerson(q, p, ctx = {}) {
   if (first.kind === 'wrong') { if (first.text) warn.push(first.text); } else if (first.text) reasons.push(first.text);
   const club = clubKey(ctx.club);
   if (club && p.clubKey) {
-    if (p.clubKey === club || p.clubKey.includes(club) || club.includes(p.clubKey)) { pts += 12; reasons.push(`Same club (${p.club})`); }
+    if (clubFits(p.clubKey, club)) { pts += 12; reasons.push(`Same club (${p.club})`); }
     else { pts -= 6; warn.push(`Different club (${p.club})`); }
   }
+  const partner = clubKey(ctx.partnerClub);
+  if (partner && p.clubKey && clubFits(p.clubKey, partner) && !clubFits(p.clubKey, club)) { pts += 10; reasons.push(`Same club as her doubles partner (${p.club})`); }
   let hard = false;
   const year = Number(ctx.year) || null;
   if (year) {
@@ -242,18 +271,50 @@ export function scorePerson(q, p, ctx = {}) {
     }
     if (p.qualifiedYear && p.qualifiedYear > year) { pts -= 30; hard = true; warn.push(`Joined in ${p.qualifiedYear}, after ${year}`); }
     if (p.deceasedYear && p.deceasedYear < year) { pts -= 50; hard = true; warn.push(`Died in ${p.deceasedYear}`); }
+    // status words (no date): only count for years after the last one she's on record for
+    const after = !p.lastYear || year > p.lastYear;
+    const since = p.lastYear ? ` (last on record ${p.lastYear})` : '';
+    if (!p.deceasedYear && p.statusWord.includes('deceased') && after) {
+      if (p.lastYear) { pts -= 40; hard = true; } else pts -= 20;
+      warn.push(`Marked deceased${since}`);
+    } else if (p.statusWord.includes('moved') && after) { pts -= 6; warn.push(`Marked moved${since}`); }
+    else if (p.statusWord.includes('inactive') && after) { pts -= 4; warn.push(`Marked inactive${since}`); }
+
+    // scores as a fingerprint
+    const r = p.results[year];
+    if (ctx.score && ctx.score.value != null && r && r.total != null) {
+      const v = Number(ctx.score.value);
+      if (ctx.score.kind === 'ae_scratch') {
+        if (v === r.total) { pts += 40; proof = true; reasons.push(`Scratch total ${fmt(v)} matches her ${year} scores`); }
+        else { pts -= 25; warn.push(`Her ${year} scratch total is ${fmt(r.total)}, not ${fmt(v)}`); }
+      } else if (ctx.score.kind === 'ae_hdcp') {
+        const diff = v - r.total;
+        if (diff >= 0 && diff % 9 === 0 && diff / 9 <= 120) { pts += 12; reasons.push(`Fits her ${year} scratch total (${fmt(r.total)} + ${diff / 9} handicap a game)`); }
+        else { pts -= 15; warn.push(`Doesn’t fit her ${year} scratch total (${fmt(r.total)})`); }
+      }
+    }
+    const e = ctx.events;
+    if (e && r) {
+      const same = ['event1', 'event2', 'event3'].every((k) => (e[k] ?? null) === (r[k] ?? null)) && [e.event1, e.event2, e.event3].some((x) => x != null);
+      if (same) { pts += 40; proof = true; reasons.push(`Same scores already on her ${year} record`); }
+      else if (e.otherScoresCount) { pts -= 20; warn.push(`Already has other ${year} scores (total ${r.total ?? '—'})`); }
+    }
   }
-  if (!year && String(p.status).toLowerCase() === 'deceased') pts -= 3;
-  return { id: p.id, person: p, pts, last, first, ggMatch, hard, reasons, warn };
+  return { id: p.id, person: p, pts, last, first, ggMatch, hard, proof, reasons, warn };
 }
 
 // Match one name. Returns { match_id, confidence: 'sure'|'likely'|'none', reasons, warn, candidates: [{id, pts, reasons, warn}] }
+// ctx.exclude: ids already taken by other rows of the same list (see matchList).
 export function matchName(index, rawName, ctx = {}) {
   const q = typeof rawName === 'string' ? parseListName(rawName) : rawName;
+  const remembered = (q.key && index.remembered && index.remembered.get(q.key)) || null;
   const pool = lookup(index, q, ctx.gg);
-  const scored = pool.map((p) => scorePerson(q, p, ctx))
-    .filter((s) => s.ggMatch || s.last.pts > 0)
+  const all = pool.map((p) => scorePerson(q, p, { ...ctx, remembered }))
+    .filter((s) => s.ggMatch || s.last.pts > 0 || s.proof)
     .sort((a, b) => b.pts - a.pts || (a.person.last_name || '').localeCompare(b.person.last_name || ''));
+  const exclude = ctx.exclude || new Set();
+  const scored = all.filter((s) => !exclude.has(s.id));
+  const takenTop = all[0] && exclude.has(all[0].id) ? all[0] : null;
   const top = scored[0];
   // a rival only counts if her first name could also fit (Barbara Wade is no rival for "S. Wade")
   const second = top && scored.slice(1).find((s) => s.first.kind !== 'wrong' || top.first.kind === 'wrong' || s.ggMatch);
@@ -265,25 +326,62 @@ export function matchName(index, rawName, ctx = {}) {
     const nameFits = top.last.pts > 0 && top.first.kind !== 'wrong' && top.first.kind !== 'none';
     // the only one who could fit that was bowling then: that year, or within two years of it
     // (e.g. "D. Morton" in 2024: Deborah bowled 2022-2025, Debra hasn't bowled in decades)
-    const active = (s) => ctx.year && s.person.yearsSet && [...s.person.yearsSet].some((y) => Math.abs(y - ctx.year) <= 2);
+    const active = (s) => ctx.year && [...s.person.yearsSet].some((y) => Math.abs(y - ctx.year) <= 2);
     const rivals = scored.slice(1).filter((s) => s.first.kind !== 'wrong' && s.last.pts > 0);
     const onlyOneBowled = active(top) && !rivals.some(active) && top.last.kind === 'exact'
       && ['exact', 'nickname', 'initial'].includes(top.first.kind) && !top.warn.some((w) => w.startsWith('Different club'));
+    const onlyRemembered = remembered && remembered.size === 1 && remembered.has(top.id);
+    // written exactly as on her record, and the others only fit by nickname (Deborah vs Debra)
+    const onlyExact = realName && top.first.kind === 'exact' && !rivals.some((s) => s.first.kind === 'exact' && s.last.kind === 'exact');
     if (top.ggMatch && realName) confidence = 'sure';
+    else if (onlyRemembered) confidence = 'sure';
+    else if (top.proof && (nameFits || top.ggMatch) && margin >= 15) confidence = 'sure';
     else if ((realName || initialInClub) && margin >= 15) confidence = 'sure';
+    else if (onlyExact && margin >= 6) confidence = 'sure';
     else if (onlyOneBowled) confidence = 'sure';
     else if (top.ggMatch && (!second || !second.ggMatch)) confidence = 'likely';
     else if (nameFits && top.pts >= 55 && margin >= 10) confidence = 'likely';
+  }
+  const extraWarn = [];
+  if (takenTop) {
+    // her best match is already on another row of this list: never more than "likely", and say so
+    if (confidence === 'sure') confidence = 'likely';
+    extraWarn.push(`${takenTop.person.first_name} ${takenTop.person.last_name} is already matched to another row of this list`);
   }
   const pick = confidence === 'none' ? null : top;
   return {
     name: q.raw,
     match_id: pick ? pick.id : null,
     confidence,
+    pts: pick ? pick.pts : null,
     reasons: pick ? pick.reasons : [],
-    warn: pick ? pick.warn : [],
+    warn: [...(pick ? pick.warn : []), ...extraWarn],
     candidates: scored.slice(0, 8).map((s) => ({ id: s.id, pts: s.pts, reasons: s.reasons, warn: s.warn })),
   };
+}
+
+// A whole list (one standings sheet): each member can only be on it once. Rows are settled strongest first;
+// a later row whose best match is already taken is matched again without her and flagged.
+// rows: [{ name, ctx }]  →  results in the same order
+export function matchList(index, rows) {
+  const rank = { sure: 2, likely: 1, none: 0 };
+  const first = rows.map((r, i) => ({ i, m: matchName(index, r.name, r.ctx || {}) }));
+  const order = [...first].sort((a, b) => rank[b.m.confidence] - rank[a.m.confidence] || (b.m.pts ?? -1e9) - (a.m.pts ?? -1e9) || a.i - b.i);
+  const taken = new Map(); // id → row index
+  const out = new Array(rows.length);
+  for (const { i, m } of order) {
+    let res = m;
+    // her match, or the person she was closest to, is already on an earlier-settled row: try again without them
+    const hit = [m.match_id, ...m.candidates.map((c) => c.id)].find((id) => id != null && taken.has(id));
+    if (hit != null) {
+      res = matchName(index, rows[i].name, { ...(rows[i].ctx || {}), exclude: new Set(taken.keys()) });
+      const j = taken.get(hit);
+      if (aliasKey(rows[j].name) && aliasKey(rows[j].name) === aliasKey(rows[i].name)) res.warn.push(`Same name as row ${j + 1}: a duplicate row?`);
+    }
+    if (res.match_id != null) taken.set(res.match_id, i);
+    out[i] = res;
+  }
+  return out;
 }
 
 // one line for the screen, e.g. "First name sounds alike (Kelsie / Kelsey) · Same club (Ada County)"

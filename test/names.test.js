@@ -149,3 +149,93 @@ test('hyphenated last name and two-word first name', () => {
 });
 
 test('nobody close', () => assert.equal(m('Zelda Quark').candidates.length, 0));
+
+// ---- remembered names, scores, status, partners, one per list ----
+import { matchList, aliasKey } from '../src/names.js';
+
+const town = [
+  { id: 21, first_name: 'Kym', last_name: 'Lewis', previous_names: '', club: 'Mini-Cassia', years: [2022] },
+  { id: 22, first_name: 'Kim', last_name: 'Lewis', club: 'Mini-Cassia', years: [2022] },
+  { id: 23, first_name: 'Mallory', last_name: 'Tobbe', club: 'Ada County', years: [2024], results: { 2024: { event1: 640, event2: 610, event3: 660, total: 1910 } } },
+  { id: 24, first_name: 'Mallory', last_name: 'Tobbe', club: 'Nampa', years: [2024], results: { 2024: { event1: 500, event2: 500, event3: 500, total: 1500 } } },
+  { id: 25, first_name: 'Ruth', last_name: 'Ames', club: 'Weiser', status: 'deceased', years: [1990, 1995] },
+  { id: 26, first_name: 'Ruth', last_name: 'Ames', club: 'Weiser', years: [2023] },
+  { id: 27, first_name: 'Ann', last_name: 'Ward', club: 'Buhl', status: 'moved', years: [2001] },
+  { id: 28, first_name: 'Shari', last_name: 'Greenwalt', club: 'Caldwell', years: [2024] },
+  { id: 29, first_name: 'Sara', last_name: 'Greenwalt', club: 'Nampa', years: [2024] },
+];
+
+test('a name linked by hand before matches again, even when it doesn’t look like her', () => {
+  const idx = buildIndex(town, [{ alias_key: aliasKey('Kym Son'), bowler_id: 21, alias: 'Kym Son' }]);
+  const r = matchName(idx, 'SON, KYM', { year: 2023 });
+  assert.equal(r.match_id, 21);
+  assert.equal(r.confidence, 'sure');
+  assert.match(r.reasons.join(' '), /Linked to her by hand before/);
+});
+
+test('All Events Scratch score picks the bowler whose scores add up', () => {
+  const idx = buildIndex(town);
+  assert.equal(matchName(idx, 'Mallory Tobbe', { year: 2024 }).confidence, 'none'); // two of her, both bowled
+  const r = matchName(idx, 'Mallory Tobbe', { year: 2024, score: { kind: 'ae_scratch', value: 1910 } });
+  assert.equal(r.match_id, 23);
+  assert.equal(r.confidence, 'sure');
+  const h = matchName(idx, 'Mallory Tobbe', { year: 2024, score: { kind: 'ae_hdcp', value: 1910 + 9 * 20 } });
+  assert.equal(h.match_id, 23);
+});
+
+test('scores fix a misspelled name', () => {
+  const idx = buildIndex(town);
+  const r = matchName(idx, 'Malory Tobe', { year: 2024, score: { kind: 'ae_scratch', value: 1910 } });
+  assert.equal(r.match_id, 23);
+  assert.equal(r.confidence, 'sure');
+});
+
+test('the same standings scores already on record settle it', () => {
+  const idx = buildIndex(town);
+  const r = matchName(idx, 'Mallory Tobbe', { year: 2024, events: { event1: 500, event2: 500, event3: 500 } });
+  assert.equal(r.match_id, 24);
+  assert.equal(r.confidence, 'sure');
+});
+
+test('deceased with no date: never for years after her last one', () => {
+  const idx = buildIndex(town);
+  const r = matchName(idx, 'Ruth Ames', { year: 2024 });
+  assert.equal(r.match_id, 26);
+  assert.equal(r.confidence, 'sure');
+  assert.match(r.candidates.find((c) => c.id === 25).warn.join(' '), /Marked deceased \(last on record 1995\)/);
+  assert.equal(matchName(idx, 'Ruth Ames', { year: 1995 }).match_id, 25);
+});
+
+test('moved counts a little against later years', () => {
+  const idx = buildIndex(town);
+  assert.match(matchName(idx, 'Ann Ward', { year: 2024 }).warn.join(' '), /Marked moved/);
+});
+
+test('a doubles partner’s club helps', () => {
+  const idx = buildIndex(town);
+  assert.equal(matchName(idx, 'S. Greenwalt', { year: 2024, club: 'Payette' }).confidence, 'none');
+  const r = matchName(idx, 'S. Greenwalt', { year: 2024, club: 'Payette', partnerClub: 'Caldwell' });
+  assert.equal(r.match_id, 28);
+  assert.match(r.reasons.join(' '), /doubles partner/);
+});
+
+test('one person per list: the second row can’t take her too', () => {
+  const idx = buildIndex([
+    { id: 1, first_name: 'Debra', last_name: 'Morton', club: 'Ada County', years: [2023] },
+    { id: 2, first_name: 'Deborah', last_name: 'Morton', club: 'Ada County', years: [2024] },
+  ]);
+  const out = matchList(idx, [{ name: 'D. Morton', ctx: { year: 2024, club: 'Ada County' } }, { name: 'Deborah Morton', ctx: { year: 2024 } }]);
+  assert.equal(out[1].match_id, 2);
+  assert.equal(out[1].confidence, 'sure');
+  assert.equal(out[0].match_id, 1);
+  assert.equal(out[0].confidence, 'likely');
+  assert.match(out[0].warn.join(' '), /already matched to another row/);
+});
+
+test('one person per list: the same name twice is flagged as a duplicate row', () => {
+  const idx = buildIndex([{ id: 1, first_name: 'Ann', last_name: 'Ward', club: 'Buhl', years: [2024] }]);
+  const out = matchList(idx, [{ name: 'Ann Ward', ctx: { year: 2024 } }, { name: 'WARD, ANN', ctx: { year: 2024 } }]);
+  assert.equal(out[0].match_id, 1);
+  assert.equal(out[1].match_id, null);
+  assert.match(out[1].warn.join(' '), /duplicate row/);
+});
