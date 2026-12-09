@@ -6,13 +6,13 @@
  *   names: bowlers in the order listed (doubles use first initials, as on the record)
  *   assocs: local associations, one per bowler or one for the whole pair/team
  *   tie: true when two bowlers shared a title
- * years: older years carry only a host (from the 200-game lists). `span` labels a lumped range,
+ * years: older years carry only a host (from the 200-game lists). `span` replaces the year label (e.g. a decade when the year is unknown),
  *   `detail` adds a short line, and a year with no host shows as not yet confirmed.
  * Names and spellings are copied from the club's Champions spreadsheet as provided.
  */
 window.GUSSIE_CHAMPIONS={
 years:[
- {"year":2028,"annual":72,"host":"Ada County (Meridian Lanes)"},
+ {"year":2028,"annual":72,"host":"Ada County"},
  {"year":2027,"annual":71,"host":"Jerome"},
  {"year":2026,"annual":70,"host":"Malad","entries":68},
  {"year":2025,"annual":69,"host":"Caldwell","entries":83},
@@ -61,8 +61,12 @@ years:[
  {"year":1982,"host":"Blackfoot"},
  {"year":1981,"host":"Bear Lake"},
  {"year":1980,"host":"Wood River"},
- {"year":1972,"span":"1972–79","host":"Weiser","detail":"Individual years still being confirmed"},
+ {"year":1979,"span":"1970s","host":"Weiser","detail":"Year not yet confirmed"},
+ {"year":1977,"host":"Soda Springs","detail":"From newspaper reports"},
+ {"year":1974,"host":"Power County","detail":"American Falls · announced in the newspaper"},
+ {"year":1973,"host":"Blackfoot","detail":"From newspaper reports"},
  {"year":1968,"host":"Malad"},
+ {"year":1963,"host":"Homedale","detail":"From newspaper reports · called the 8th annual"},
  {"year":1957,"detail":"The first club tournament"},
 ],
 titles:[
