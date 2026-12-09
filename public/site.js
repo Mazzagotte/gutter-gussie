@@ -58,3 +58,5 @@ document.querySelectorAll('[data-results-year]').forEach(l=>l.hidden=l.dataset.r
 tabs.forEach((t,i)=>{t.addEventListener('click',()=>pick(t.dataset.resultsPick));
 t.addEventListener('keydown',e=>{const d=e.key==='ArrowRight'?1:e.key==='ArrowLeft'?-1:0;if(!d)return;e.preventDefault();const n=tabs[(i+d+tabs.length)%tabs.length];n.focus();pick(n.dataset.resultsPick)})});
 pick(tabs[0].dataset.resultsPick)})();
+/* Phones: keep the current Tournament tab visible in its sideways-scrolling bar. */
+(()=>{const bar=document.querySelector('.tourney-subnav>.wrap');if(!bar)return;const show=()=>{const a=bar.querySelector('a[aria-current]');if(a&&bar.scrollWidth>bar.clientWidth)bar.scrollLeft=a.offsetLeft-(bar.clientWidth-a.offsetWidth)/2};window.addEventListener('hashchange',()=>setTimeout(show));setTimeout(show)})();
