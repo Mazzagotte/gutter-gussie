@@ -49,7 +49,4 @@ more.textContent=`Show all ${ranked.length} associations`;
 
 /* The host sites map and list live in hosts.js; it opens a year's champions through this. */
 window.gussieShowChampions=search;
-const latest=Math.max(...years);
-const next=data.years.filter(y=>y.year>latest&&y.host&&y.annual).sort((a,b)=>a.year-b.year)[0];const homeNext=document.getElementById('home-next');if(next&&homeNext)homeNext.textContent=`Next up: ${next.host}, ${next.year}`;
-if(next)document.getElementById('next-tourney').textContent=`The ${ordinal(next.annual)} annual tournament is in ${next.host} in ${next.year}. Dates, fees, and entry details will be posted when available.`;
 })();

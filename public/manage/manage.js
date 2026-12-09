@@ -119,6 +119,8 @@
     if (on && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = on.offsetLeft - nav.offsetLeft - (nav.clientWidth - on.offsetWidth) / 2;
   }
 
+  const ordinal = (n) => n + (['th', 'st', 'nd', 'rd'][(n % 100 - 20) % 10] || ['th', 'st', 'nd', 'rd'][n % 100] || 'th');
+
   // Tabs: tabsHtml() draws the buttons, panels are <section role="tabpanel" data-tab="key">.
   // The open tab is remembered per page type, so saving or coming back keeps you where you were.
   const tabMemory = {};
@@ -407,7 +409,7 @@
       <div class="field ${opts.cls || ''}"><label for="f-${name}">${label}</label>
         <input id="f-${name}" name="${name}" value="${esc(b[name] ?? '')}"${opts.type ? ` type="${opts.type}"` : ''}${opts.ph ? ` placeholder="${esc(opts.ph)}"` : ''}${opts.extra || ''}></div>`;
     const lastYear = years.length ? years[years.length - 1].year : null;
-    const yearsBowled = Math.max(years.length, b.legacy_years_bowled || 0);
+    const yearsBowled = years.length;
 
     const tabs = [
       { key: 'profile', label: 'Profile' },
@@ -455,7 +457,7 @@
             </select></div>
             ${f('qualified_date', 'Qualified', { ph: 'YYYY-MM-DD or YYYY' })}${f('qualifying_score', 'Qualifying game / series', { type: 'number' })}
             ${f('status_note', 'Status note', { ph: 'e.g. deceased March 2, 1997' })}
-            ${f('deceased_date', 'Date of passing', { ph: 'YYYY-MM-DD or YYYY' })}
+            ${f('deceased_date', 'Date of passing', { ph: 'YYYY-MM-DD, YYYY-MM or YYYY' })}
             <label class="check"><input type="checkbox" name="original_member"${b.original_member ? ' checked' : ''}> Original Member (OM)</label>
           </div>
           <div class="sub">Contact</div>
@@ -473,7 +475,6 @@
             ${avg ? `<p class="small muted" style="margin-top:4px">${avg.value == null ? '' : `<b style="color:var(--ink)">${avg.value}</b> from ${esc(avg.method)}. `}${esc(avg.note || '')}</p>` : ''}
             <div class="grid two-col">
               ${f('usbc_average', 'USBC average', { type: 'number' })}${f('usbc_average_season', 'Season', { ph: '2025-26' })}
-              ${f('legacy_years_bowled', 'Years count from old sheet', { type: 'number' })}
             </div>
             <p class="small muted" style="margin:8px 0 0">3+ years bowled with scores: last three years’ totals ÷ 27. Fewer: her USBC average.</p>
           </div>
@@ -481,13 +482,13 @@
             <h3>Years bowled <span class="muted" id="ycount"></span></h3>
             <div class="years" id="years" style="margin-top:8px"></div>
             <div class="row need-edit"><input id="newyear" type="number" placeholder="Add a year" style="max-width:130px" aria-label="Add a year"><button type="button" class="ghost small" id="addyear">Add</button></div>
-            <p class="small muted" style="margin:8px 0 0">Years bowled = the longer of this list or the old sheet’s count. Gold years had a “?” in the old sheet. Purple years were added because she bowled a 200 that year.</p>
+            <p class="small muted" style="margin:8px 0 0">Years bowled = the years in this list. Gold years had a “?” in the old sheet. Purple years were added because she bowled a 200 that year.</p>
           </div>
         </div>`)}
       </form>
       ${isNew ? '' : panel('bowler', 'scores', data.results.length ? `<div class="table-wrap"><table>
-          <thead><tr><th>Year</th><th class="num">Event 1</th><th class="num">Event 2</th><th class="num">Event 3</th><th class="num">Total</th><th>Placing</th><th>Award</th></tr></thead><tbody>
-          ${data.results.map((r) => `<tr><td><a href="#/tournament/${r.year}">${r.year}</a></td><td class="num">${r.event1 ?? ''}</td><td class="num">${r.event2 ?? ''}</td><td class="num">${r.event3 ?? ''}</td><td class="num"><b>${r.total ?? ''}</b></td><td>${esc(r.placing)}</td><td>${esc(r.award)}</td></tr>`).join('')}
+          <thead><tr><th>Year</th><th class="num">Event 1</th><th class="num">Event 2</th><th class="num">Event 3</th><th class="num">Total</th></tr></thead><tbody>
+          ${data.results.map((r) => `<tr><td><a href="#/tournament/${r.year}">${r.year}</a></td><td class="num">${r.event1 ?? ''}</td><td class="num">${r.event2 ?? ''}</td><td class="num">${r.event3 ?? ''}</td><td class="num"><b>${r.total ?? ''}</b></td></tr>`).join('')}
           </tbody></table></div>` : '<div class="card muted">No scores on record yet. Scores come in from a tournament year’s standings.</div>')}
       ${isNew ? '' : panel('bowler', 'honors', `<div id="honorsbox">${bowlerHonorsHtml(data)}</div>`)}
       ${isNew ? '' : panel('bowler', 'games200', `<div id="g200box">${bowler200Html(data)}</div>`)}
@@ -1104,7 +1105,7 @@
   }
 
   // ---------- honors ----------
-  const HONOR_LABEL = { hall_of_fame: 'Hall of Fame', champion: 'Champion', game: 'High game', series: 'High series', other: 'Other', bar: 'Year bar' };
+  const HONOR_LABEL = { hall_of_fame: 'Hall of Fame', champion: 'Champion', series: 'High series', other: 'Other', bar: 'Year bar' };
   const honorWho = (h) => (h.bowler_id ? `<a href="#/bowler/${h.bowler_id}">${esc(h.first_name)} ${esc(h.last_name)}</a>${h.gg_number ? ` <span class="small muted">#${esc(h.gg_number)}</span>` : ''}`
     : `${esc(h.name)} <span class="tag gold" title="Not linked to a member record yet">not linked</span>`);
 
@@ -1174,7 +1175,7 @@
       ${can('people') && !cnt.hall_of_fame && !cnt.champion ? `<div class="note">The Hall of Fame and past champions are typed into the public website. <button type="button" class="small" id="himport">Import them here</button>
         <span class="small">Each is linked to the member’s record when the name clearly fits one person (nicknames, maiden names, club and year all count). Close spellings are linked but marked “check”; the rest are marked “not linked” for you to link.</span></div>` : ''}
       <div id="hbox"></div>
-      <div class="tabs" role="tablist">${[['', 'All'], ['hall_of_fame', 'Hall of Fame'], ['champion', 'Champions'], ['game', 'High games'], ['series', 'High series'], ['other', 'Other']]
+      <div class="tabs" role="tablist">${[['', 'All'], ['hall_of_fame', 'Hall of Fame'], ['champion', 'Champions'], ['series', 'High series'], ['other', 'Other']]
         .map(([k, l]) => `<button type="button" role="tab" data-k="${k}" aria-selected="${k === kind}">${l}${k && cnt[k] ? ` <span class="n">${fmtNum(cnt[k].n)}</span>` : ''}</button>`).join('')}</div>
       <div class="toolbar"><input id="hq" type="search" value="${esc(q)}" placeholder="Search name, title or details" aria-label="Search honors">
         ${totalUnlinked ? `<label class="check nowrap" style="margin:0;flex:none"><input type="checkbox" id="hun"${unlinked ? ' checked' : ''}> Only not linked to a member (${totalUnlinked})</label>` : ''}
@@ -1312,7 +1313,7 @@
       <div class="grid">
         <div class="field"><label for="g2y">Year</label><input id="g2y" name="year" type="number" value="${esc(g.year ?? '')}" placeholder="${esc(g.year_range || 'YYYY')}"></div>
         <div class="field"><label for="g2s">Score</label><input id="g2s" name="score" type="number" min="200" max="300" value="${esc(g.score ?? '')}"></div>
-        <div class="field"><label for="g2site">Site</label><input id="g2site" name="site" value="${esc(g.site || '')}" placeholder="Host site"></div>
+        <div class="field"><label for="g2site">Site</label><input id="g2site" name="site" value="${esc(g.year ? '' : g.site || '')}" placeholder="${esc(g.year ? g.site || 'From the year' : 'Only if the year is unknown')}"></div>
         <div class="field span2"><label for="g2n">Note</label><input id="g2n" name="note" value="${esc(g.note || '')}"></div>
       </div>
       <div class="row"><button>${g.id ? (g.needs_data ? 'Save &amp; mark settled' : 'Save') : 'Add game'}</button>
@@ -1712,7 +1713,7 @@
   }
 
   function yearsSummary(p) {
-    const n = Math.max(p.years.length, p.legacy_years_bowled || 0);
+    const n = p.years.length;
     if (!n) return 'No years bowled listed';
     const range = p.years.length ? ` (${p.years[0]}${p.years.length > 1 ? '–' + p.years[p.years.length - 1] : ''})` : '';
     return `${n} year${n === 1 ? '' : 's'} bowled${range}`;
@@ -1877,9 +1878,10 @@
         <form id="newyear" class="row"><input name="year" type="number" placeholder="Year" style="width:100px" required aria-label="Year"><button>Open year</button></form>
       </div>
       <div class="table-wrap scroll"><table>
-        <thead><tr><th>Year</th><th>Location</th><th class="hide-sm">Dates</th><th class="num">Bowled</th><th class="num">With scores</th><th></th></tr></thead>
+        <thead><tr><th>Year</th><th>Host</th><th class="hide-sm">Dates</th><th class="num">Bowled</th><th class="num">With scores</th><th></th></tr></thead>
         <tbody>${list.map((t) => `<tr class="click" data-year="${t.year}">
-          <td><a href="#/tournament/${t.year}"><b>${t.year}</b></a></td><td>${esc(t.location || '')}</td><td class="hide-sm">${esc(t.dates || '')}</td>
+          <td><a href="#/tournament/${t.year}"><b>${esc(t.label || t.year)}</b></a>${t.annual ? ` <span class="muted small">${ordinal(t.annual)}</span>` : ''}</td>
+          <td>${t.cancelled ? '<span class="tag">Cancelled</span>' : esc(t.location || '')}${t.to_confirm ? ' <span class="tag gold">To confirm</span>' : ''}</td><td class="hide-sm">${esc(t.dates || '')}</td>
           <td class="num">${fmtNum(t.bowlers)}</td><td class="num">${t.with_scores ? fmtNum(t.with_scores) : ''}</td>
           <td>${t.unmatched ? `<span class="tag red">${t.unmatched} without a bowler</span>` : ''}</td></tr>`).join('')}
         </tbody></table></div>`;
@@ -1904,7 +1906,7 @@
     app.innerHTML = `
       <div class="pagehead">
         <div class="title"><a class="crumb" href="#/tournaments">← Tournaments</a><h1>${year} tournament</h1>
-          <span class="muted small">${esc([info.location, info.dates].filter(Boolean).join(' · '))}</span></div>
+          <span class="muted small">${esc(info.cancelled ? 'Cancelled' : [info.location, info.dates].filter(Boolean).join(' · '))}</span></div>
         ${t.results.length ? '<button type="button" class="ghost small" id="csv">Download scores (CSV)</button>' : ''}
       </div>
       <div class="facts">
@@ -1917,11 +1919,10 @@
 
       ${panel('year', 'scores', t.results.length ? `
         <div class="toolbar"><input id="sfilter" type="search" placeholder="Filter by name, GG# or club" aria-label="Filter scores"><span class="count" id="scount">${t.results.length} bowlers</span></div>
-        <div class="table-wrap scroll"><table><thead><tr><th class="num">#</th><th>Bowler</th><th class="hide-sm">Club</th><th class="num">Event 1</th><th class="num">Event 2</th><th class="num">Event 3</th><th class="num">Total</th><th>Placing</th><th>Award</th><th></th></tr></thead><tbody>
+        <div class="table-wrap scroll"><table><thead><tr><th class="num">#</th><th>Bowler</th><th class="hide-sm">Club</th><th class="num">Event 1</th><th class="num">Event 2</th><th class="num">Event 3</th><th class="num">Total</th><th></th></tr></thead><tbody>
           ${t.results.map((r, i) => `<tr data-r="${r.id}" data-s="${esc(`${r.first_name} ${r.last_name} ${r.gg_number ?? ''} ${r.club || ''}`.toLowerCase())}"><td class="num muted">${i + 1}</td>
             <td><a href="#/bowler/${r.bowler_id}">${esc(r.last_name)}, ${esc(r.first_name)}</a> <span class="muted small">#${esc(r.gg_number ?? '')}</span></td><td class="hide-sm">${esc(r.club || '')}</td>
             <td class="num">${r.event1 ?? ''}</td><td class="num">${r.event2 ?? ''}</td><td class="num">${r.event3 ?? ''}</td><td class="num"><b>${r.total ?? ''}</b></td>
-            <td><input name="placing" value="${esc(r.placing)}" placeholder="—" aria-label="Placing"></td><td><input name="award" value="${esc(r.award)}" placeholder="—" aria-label="Award"></td>
             <td><button type="button" class="danger small del need-edit" title="Delete this score" aria-label="Delete this score">×</button></td></tr>`).join('')}
         </tbody></table></div>` : '<div class="card muted">No scores yet for this year. Use <b>Upload standings</b>.</div>')}
 
@@ -1946,9 +1947,14 @@
         <div id="preview"></div></div>`)}
 
       ${panel('year', 'details', `<form id="tf" class="card"><div class="grid">
-        ${inp('location', 'Location')}${inp('dates', 'Dates')}${inp('events', 'Events')}${inp('divisions', 'Divisions')}
-        <div class="field wide"><label for="t-notes">Notes</label><textarea id="t-notes" name="notes" rows="2">${esc(info.notes || '')}</textarea></div>
-      </div><div class="row need-edit" style="margin-top:10px"><button>Save year details</button></div></form>`)}`;
+        ${inp('location', 'Host town')}${inp('dates', 'Dates')}
+        <div class="field"><label for="t-annual">Annual number</label><input id="t-annual" name="annual" type="number" min="1" value="${esc(info.annual ?? '')}" placeholder="e.g. 71"></div>
+        ${inp('label', 'Year label')}
+        <div class="field wide"><label for="t-notes">Note</label><textarea id="t-notes" name="notes" rows="2">${esc(info.notes || '')}</textarea></div>
+        <label class="check"><input type="checkbox" name="to_confirm"${info.to_confirm ? ' checked' : ''}> Host still to confirm</label>
+        <label class="check"><input type="checkbox" name="cancelled"${info.cancelled ? ' checked' : ''}> Cancelled (no tournament, so nobody bowled)</label>
+      </div>
+      <p class="small muted" style="margin:10px 0 0">Host town, annual number, note and “to confirm” show on the website’s Host sites. Year label replaces the year there when the exact year isn’t known (e.g. “1970s”).</p><div class="row need-edit" style="margin-top:10px"><button>Save year details</button></div></form>`)}`;
 
     wireTabs('year');
 
@@ -1966,14 +1972,10 @@
       $('#scount').textContent = `${n} of ${t.results.length} bowlers`;
     });
 
-    // placing / award save when you leave the box
+    // Titles and awards live in Honors & awards, not on the score row.
     $$('tr[data-r]').forEach((tr) => {
       const id = tr.dataset.r;
       const r = t.results.find((x) => String(x.id) === id);
-      tr.querySelectorAll('input').forEach((inpEl) => inpEl.addEventListener('change', async () => {
-        r[inpEl.name] = inpEl.value;
-        try { await api(`results/${id}`, { method: 'PUT', body: r }); toast('Saved'); } catch (err) { toast(err.message, true); }
-      }));
       tr.querySelector('.del').addEventListener('click', async () => {
         if (!confirm(`Delete ${r.first_name} ${r.last_name}'s ${year} scores?`)) return;
         try { await api(`results/${id}`, { method: 'DELETE' }); toast('Deleted'); render(); } catch (err) { toast(err.message, true); }
@@ -2006,8 +2008,8 @@
 
     const csvBtn = $('#csv');
     if (csvBtn) csvBtn.addEventListener('click', () => downloadCsv(`gutter-gussie-${year}-scores.csv`,
-      [['GG#', 'Name', 'Club', 'Event 1', 'Event 2', 'Event 3', 'Total', 'Placing', 'Award'],
-        ...t.results.map((r) => [r.gg_number, `${r.first_name} ${r.last_name}`, r.club, r.event1, r.event2, r.event3, r.total, r.placing, r.award])]));
+      [['GG#', 'Name', 'Club', 'Event 1', 'Event 2', 'Event 3', 'Total'],
+        ...t.results.map((r) => [r.gg_number, `${r.first_name} ${r.last_name}`, r.club, r.event1, r.event2, r.event3, r.total])]));
 
     $('#standings').addEventListener('change', (e) => e.target.files[0] && previewStandings(year, e.target.files[0]));
   }

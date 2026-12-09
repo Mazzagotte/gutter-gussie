@@ -355,9 +355,9 @@ def main(members_path, averages_path, out_path):
         # id = position + 1
         "bowler_fields": ["gg_number", "gg_conflict", "first_name", "last_name", "previous_names", "club_id",
                           "qualified_date", "original_member", "qualifying_score", "status", "status_note",
-                          "legacy_years_bowled", "notes", "review_note"],
+                          "notes", "review_note"],
         "bowlers": [[b["gg"], b.get("conflict", 0), b["first"], b["last"], b["prev"], club_ids.get(b["club"]),
-                     b["qdate"], b["om"], b["score"], b["status"], b["status_note"], b["legacy"], b["notes"],
+                     b["qdate"], b["om"], b["score"], b["status"], b["status_note"], b["notes"],
                      "; ".join(b["review"])] for b in bowlers],
         "years": [[i + 1, y, q] for i, b in enumerate(bowlers) for y, q in sorted(b["years"])],
         "results": [[bi + 1, year, e1, e2, e3, total] for bi, year, e1, e2, e3, total in results],
