@@ -51,6 +51,7 @@ decades.forEach((rs,d)=>{const sec=el('div','host-decade');sec.append(el('h3',nu
   if(r.place){const pick=el('button','host-pick');pick.type='button';pick.dataset.place=r.place;pick.setAttribute('aria-label',`${r.label}, ${r.place}. Show on the map.`);pick.append(...body);li.append(pick)}else li.append(...body);
   const links=el('span','host-links');
   if(r.upcoming)links.append(el('span','champ-tag','Upcoming'));
+  if(r.confirm)links.append(el('span','champ-tag host-confirm','To confirm'));
   if(RESULTS.has(r.year)){const a=el('a','host-link','Results');a.href='#tourney-results';a.addEventListener('click',()=>{const t=document.querySelector(`[data-results-pick="${r.year}"]`);if(t)setTimeout(()=>t.click())});links.append(a)}
   if(champYears.has(r.year)){const b=el('button','host-link','Champions');b.type='button';b.addEventListener('click',()=>window.gussieShowChampions&&window.gussieShowChampions(String(r.year)));links.append(b)}
   if(links.childNodes.length)li.append(links);
