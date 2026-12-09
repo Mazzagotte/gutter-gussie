@@ -5,3 +5,4 @@ node_modules
 seed/
 *.xlsx
 games200.json
+__pycache__/
