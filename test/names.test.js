@@ -103,6 +103,18 @@ test('initial: the only one who bowled that year is sure', () => {
   assert.equal(matchName(idx2, 'D. Morton', { club: 'Ada County', year: 2019 }).match_id, 1);
 });
 
+test('"Deb Morton" in 2024 is the Morton bowling lately, even before 2024 results are in', () => {
+  const idx3 = buildIndex([
+    { id: 1, first_name: 'Debra', last_name: 'Morton', club: 'Ada County', qualified_date: '1984-11-17', years: [1985, 1986] },
+    { id: 2, first_name: 'Deborah', last_name: 'Morton', club: 'Ada County', qualified_date: '2021-12-15', years: [2022, 2023] },
+  ]);
+  const r = matchName(idx3, 'Deb Morton', { year: 2024 });
+  assert.equal(r.match_id, 2);
+  assert.equal(r.confidence, 'sure');
+  assert.match(r.candidates.find((c) => c.id === 1).warn.join(' '), /Nearest year bowled: 1986/);
+  assert.equal(matchName(idx3, 'Deb Morton', { year: 1986 }).match_id, 1);
+});
+
 test('joined after the year is never sure', () => {
   const r = m('Sue Hall', { year: 2024 });
   assert.notEqual(r.confidence, 'sure');

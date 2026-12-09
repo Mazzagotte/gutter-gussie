@@ -233,6 +233,13 @@ export function scorePerson(q, p, ctx = {}) {
   const year = Number(ctx.year) || null;
   if (year) {
     if (p.yearsSet.has(year)) { pts += 10; reasons.push(`Bowled ${year}`); }
+    else if (p.yearsSet.size) {
+      // not that year, but how close? Bowling around then makes her likely; not for decades makes her unlikely.
+      // (Only from years on record: no years at all says nothing, since older years are patchy.)
+      const near = [...p.yearsSet].reduce((b, y) => (Math.abs(y - year) < Math.abs(b - year) ? y : b));
+      if (Math.abs(near - year) <= 2) { pts += 6; reasons.push(`Bowled ${near}`); }
+      else if (Math.abs(near - year) > 10) { pts -= 8; warn.push(`Nearest year bowled: ${near}`); }
+    }
     if (p.qualifiedYear && p.qualifiedYear > year) { pts -= 30; hard = true; warn.push(`Joined in ${p.qualifiedYear}, after ${year}`); }
     if (p.deceasedYear && p.deceasedYear < year) { pts -= 50; hard = true; warn.push(`Died in ${p.deceasedYear}`); }
   }
@@ -256,10 +263,11 @@ export function matchName(index, rawName, ctx = {}) {
     const realName = top.last.kind === 'exact' && ['exact', 'nickname'].includes(top.first.kind);
     const initialInClub = top.last.kind === 'exact' && top.first.kind === 'initial' && top.reasons.some((r) => r.startsWith('Same club'));
     const nameFits = top.last.pts > 0 && top.first.kind !== 'wrong' && top.first.kind !== 'none';
-    // the only one who could fit that bowled that year (e.g. "D. Morton" in 2024: Deborah bowled, Debra didn't)
-    const bowled = (s) => ctx.year && s.reasons.includes(`Bowled ${ctx.year}`);
+    // the only one who could fit that was bowling then: that year, or within two years of it
+    // (e.g. "D. Morton" in 2024: Deborah bowled 2022-2025, Debra hasn't bowled in decades)
+    const active = (s) => ctx.year && s.person.yearsSet && [...s.person.yearsSet].some((y) => Math.abs(y - ctx.year) <= 2);
     const rivals = scored.slice(1).filter((s) => s.first.kind !== 'wrong' && s.last.pts > 0);
-    const onlyOneBowled = bowled(top) && !rivals.some(bowled) && top.last.kind === 'exact'
+    const onlyOneBowled = active(top) && !rivals.some(active) && top.last.kind === 'exact'
       && ['exact', 'nickname', 'initial'].includes(top.first.kind) && !top.warn.some((w) => w.startsWith('Different club'));
     if (top.ggMatch && realName) confidence = 'sure';
     else if ((realName || initialInClub) && margin >= 15) confidence = 'sure';

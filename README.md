@@ -88,7 +88,7 @@ The Join form on the public site sends applications to the portal (**Application
 Standings uploads, the champions / Hall of Fame import, the 200-game import, the “Scores without a bowler” queue and membership applications all use `src/names.js`. It scores every member against a name from a list and explains why:
 
 - **Name:** exact, previous (maiden) name, a name in brackets (“Valeria (Ranae)”), a known nickname (Barb / Barbara), a sound-alike spelling (Kelsey / Kelsie / Kelsee, Cheryl / Sheryl), a one-letter typo (Abra / Adra), “Last, First” order, initials, Jr./Sr.
-- **Context:** same GG#, same club, bowled that year; joined after that year or died before it counts against her. When only one of the people who could fit bowled that year (e.g. “D. Morton” in 2024), that settles it.
+- **Context:** same GG#, same club, bowled that year; joined after that year or died before it counts against her. Bowling within two years of it helps a little; not having bowled for more than ten years counts against her. When only one of the people who could fit was bowling then (that year or within two years of it), that settles it: “Deb Morton” in 2024 is Deborah (bowling 2022–2025), not Debra (not since the 1980s).
 
 Results: **sure** (real name match, clearly ahead of anyone else) is linked; **likely** (close spelling, initial only, GG# with another name,) is linked but flagged to check, with the reason; otherwise nobody is linked and the best guesses are listed first. To add a nickname, add it to `NICK_GROUPS` in `src/names.js` and run `npm test`.
 
