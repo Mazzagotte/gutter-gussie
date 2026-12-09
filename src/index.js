@@ -266,6 +266,8 @@ async function route(request, env, url) {
 
   // the public website's Host sites, "Next up" and results headings (no sign-in; towns and years only)
   if (a === 'public' && b === 'hosts' && method === 'GET') return publicHosts(db);
+  // the home page's "By the numbers" strip (no sign-in; counts only, nothing about any one member)
+  if (a === 'public' && b === 'stats' && method === 'GET') return publicStats(db);
 
   const user = await currentUser(request, db);
   if (!user) throw new HttpError(401, 'Please sign in.');
@@ -809,6 +811,56 @@ async function publicHosts(db) {
      WHERE location <> '' OR cancelled = 1 OR notes <> '' ORDER BY year`
   ).all();
   return json({ years: results }, 200, { 'cache-control': 'public, max-age=300' });
+}
+
+// Counts for the home page's "By the numbers" strip.
+// - Active members: different bowlers in the last 5 tournaments that have bowlers recorded
+//   (cancelled years never have any, so they're skipped on their own).
+// - Annual tournaments: the annual number of the latest tournament with bowlers recorded,
+//   so a future year set up in Tournaments doesn't count until it's bowled.
+// - 200 games: every game with a real score, linked to a member or not; unclear entries wait until they're read.
+// - New Gussies: qualified this calendar year (Mountain time); until the first one is entered, last year's.
+async function publicStats(db) {
+  const thisYear = Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Denver', year: 'numeric' }).format(new Date()));
+  const [totals, recent, latest, newRows] = await db.batch([
+    db.prepare(
+      `SELECT (SELECT count(*) FROM bowlers) AS total_members,
+              (SELECT count(*) FROM game_200s WHERE score IS NOT NULL AND needs_data <> 'unclear_entry') AS games_200`
+    ),
+    db.prepare('SELECT DISTINCT year FROM bowler_years WHERE year <= ? ORDER BY year DESC LIMIT 5').bind(thisYear),
+    db.prepare(
+      `SELECT t.year, t.annual FROM tournaments t
+       WHERE t.cancelled = 0 AND t.annual IS NOT NULL AND t.year <= ? AND EXISTS (SELECT 1 FROM bowler_years y WHERE y.year = t.year)
+       ORDER BY t.year DESC LIMIT 1`
+    ).bind(thisYear),
+    db.prepare(
+      `SELECT substr(qualified_date, 1, 4) AS year, count(*) AS n FROM bowlers
+       WHERE substr(qualified_date, 1, 4) IN (?, ?) GROUP BY 1`
+    ).bind(String(thisYear), String(thisYear - 1)),
+  ]);
+  const years = recent.results.map((r) => r.year);
+  let active = 0;
+  if (years.length) {
+    const row = await db.prepare(
+      `SELECT count(DISTINCT bowler_id) AS n FROM bowler_years WHERE year IN (${years.map(() => '?').join(',')})`
+    ).bind(...years).first();
+    active = row.n;
+  }
+  const newBy = Object.fromEntries(newRows.results.map((r) => [Number(r.year), r.n]));
+  const newYear = newBy[thisYear] ? thisYear : thisYear - 1;
+  const t = totals.results[0], last = latest.results[0] || {};
+  return json({
+    total_members: t.total_members,
+    active_members: active,
+    active_from: years.length ? Math.min(...years) : null,
+    active_to: years.length ? Math.max(...years) : null,
+    annual_tournaments: last.annual ?? null,
+    latest_tournament_year: last.year ?? null,
+    games_200: t.games_200,
+    new_members: newBy[newYear] || 0,
+    new_members_year: newYear,
+    as_of: new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Denver' }).format(new Date()),
+  }, 200, { 'cache-control': 'public, max-age=900' });
 }
 
 // A cancelled year (e.g. 2020, COVID-19) had no tournament, so nobody can be listed as bowling it.
