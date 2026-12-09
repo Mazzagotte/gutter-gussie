@@ -86,9 +86,21 @@ test('two people with the same name: bowled that year is only "likely"', () => {
   assert.equal(m('Mary Miller').confidence, 'none');
   const r = m('Mary Miller', { year: 2024 });
   assert.equal(r.match_id, 7);
-  assert.equal(r.confidence, 'likely');
+  assert.equal(r.confidence, 'sure'); // only one Mary Miller bowled 2024
   const c = m('Mary Miller', { year: 2024, club: 'Buhl' });
   assert.equal(c.confidence, 'sure');
+});
+
+test('initial: the only one who bowled that year is sure', () => {
+  const idx2 = buildIndex([
+    { id: 1, first_name: 'Debra', last_name: 'Morton', club: 'Ada County', qualified_date: '1984-11-17', years: [] },
+    { id: 2, first_name: 'Deborah', last_name: 'Morton', club: 'Ada County', qualified_date: '2021-12-15', years: [2022, 2023, 2024] },
+  ]);
+  const r = matchName(idx2, 'D. Morton', { club: 'Ada County', year: 2024 });
+  assert.equal(r.match_id, 2);
+  assert.equal(r.confidence, 'sure');
+  // 2019: Deborah hadn't joined yet (qualified 2021), so it can only be Debra
+  assert.equal(matchName(idx2, 'D. Morton', { club: 'Ada County', year: 2019 }).match_id, 1);
 });
 
 test('joined after the year is never sure', () => {

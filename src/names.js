@@ -256,8 +256,14 @@ export function matchName(index, rawName, ctx = {}) {
     const realName = top.last.kind === 'exact' && ['exact', 'nickname'].includes(top.first.kind);
     const initialInClub = top.last.kind === 'exact' && top.first.kind === 'initial' && top.reasons.some((r) => r.startsWith('Same club'));
     const nameFits = top.last.pts > 0 && top.first.kind !== 'wrong' && top.first.kind !== 'none';
+    // the only one who could fit that bowled that year (e.g. "D. Morton" in 2024: Deborah bowled, Debra didn't)
+    const bowled = (s) => ctx.year && s.reasons.includes(`Bowled ${ctx.year}`);
+    const rivals = scored.slice(1).filter((s) => s.first.kind !== 'wrong' && s.last.pts > 0);
+    const onlyOneBowled = bowled(top) && !rivals.some(bowled) && top.last.kind === 'exact'
+      && ['exact', 'nickname', 'initial'].includes(top.first.kind) && !top.warn.some((w) => w.startsWith('Different club'));
     if (top.ggMatch && realName) confidence = 'sure';
     else if ((realName || initialInClub) && margin >= 15) confidence = 'sure';
+    else if (onlyOneBowled) confidence = 'sure';
     else if (top.ggMatch && (!second || !second.ggMatch)) confidence = 'likely';
     else if (nameFits && top.pts >= 55 && margin >= 10) confidence = 'likely';
   }
