@@ -77,10 +77,25 @@ The Join form on the public site sends applications to the portal (**Application
 | Director Portal page | `public/manage/` |
 | Sign-in page | `public/login/` |
 | Portal API, sign-in, roles (Worker) | `src/index.js` |
+| Name matching for every import (tests: `npm test`) | `src/names.js`, `test/names.test.js` |
 | First manager account | `tools/create_manager.py` |
-| Database tables | `migrations/` (200 games: `0006_games_200.sql`) |
+| Database tables | `migrations/` (200 games: `0006_games_200.sql`; honor match notes: `0007_honor_match_note.sql`; remembered names: `0008_name_aliases.sql`) |
 | Old spreadsheet → seed file converter | `tools/clean_spreadsheets.py` |
 | Old 200-game lists → import file | `tools/clean_200_games.py` |
+
+## Name matching
+
+Standings uploads, the champions / Hall of Fame import, the 200-game import, the “Scores without a bowler” queue and membership applications all use `src/names.js`. It scores every member against a name from a list and explains why:
+
+- **Name:** exact, previous (maiden) name, a name in brackets (“Valeria (Ranae)”), a known nickname (Barb / Barbara), a sound-alike spelling (Kelsey / Kelsie / Kelsee, Cheryl / Sheryl), a one-letter typo (Abra / Adra), “Last, First” order, initials, Jr./Sr. An exact spelling beats a nickname (Deborah over Debra).
+- **Remembered names:** every name a person links by hand (unmatched scores, standings picks, honors, 200 games) is saved in `name_aliases`, so the same spelling matches by itself next time. When the list's last name isn't one of hers, the portal offers to add it as a previous name.
+- **Years bowled:** from everything that proves she was there: the years list, scores, 200 games and titles. Bowled that year counts most; within two years helps; nothing for more than ten years counts against her. If only one of the people who could fit was bowling then, that settles it (“Deb Morton” in 2024 is Deborah, bowling 2022–2025, not Debra).
+- **Scores:** an All Events Scratch title must equal her scratch total that year; All Events Handicap must be her scratch total plus 9 × a handicap; standings scores already on her record settle a match; in the cleanup queue, someone who already has other scores that year is unlikely.
+- **Doubles partners:** once one partner matches, her club helps find the other.
+- **One person per list:** on a standings sheet each member can only be matched once; later rows are matched again without her and flagged (and the same name twice is flagged as a possible duplicate row).
+- **Status:** joined after the year, died before it, or marked deceased (with no date) after her last year rules her out; moved / inactive count a little against later years. GG# and club count too.
+
+Results: **sure** is linked; **likely** is linked but flagged to check, with the reason; otherwise nobody is linked and the best guesses are listed first. To add a nickname, add it to `NICK_GROUPS` in `src/names.js` and run `npm test`.
 
 ## Tournament results (public site)
 

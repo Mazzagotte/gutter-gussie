@@ -6,6 +6,8 @@
 // password, the person must change it at first sign-in, sessions live in an HttpOnly cookie
 // (only a hash of the token is stored), and repeated failed sign-ins lock that name out for 15 minutes.
 
+import { buildIndex, matchName, matchList, explain, aliasKey, parseListName, profile } from './names.js';
+
 const PAGE_SIZE = 50;
 
 const BOWLER_FIELDS = {
@@ -344,6 +346,7 @@ async function route(request, env, url) {
     const id = toId(b);
     if (!c && method === 'GET') return json(await getBowler(db, id));
     if (!c && method === 'PUT') return json(await saveBowler(db, id, await body(request), ctx));
+    if (c === 'previous-name' && method === 'POST') return json(await addPreviousName(db, ctx, id, await body(request)));
   }
 
   if (a === 'tournaments') {
@@ -867,6 +870,7 @@ async function addResults(db, year, data, ctx, opts = {}) {
   if (rows.length > 2000) throw new HttpError(400, 'Too many rows in one upload.');
   const stmts = [db.prepare('INSERT OR IGNORE INTO tournaments (year) VALUES (?)').bind(year)];
   let saved = 0, parked = 0;
+  const remember = [];
   for (const row of rows) {
     const vals = resultValues(row);
     if (row.bowler_id) {
@@ -877,6 +881,7 @@ async function addResults(db, year, data, ctx, opts = {}) {
            event3 = excluded.event3, total = excluded.total, placing = excluded.placing, award = excluded.award`
       ).bind(id, year, ...vals));
       stmts.push(db.prepare('INSERT OR IGNORE INTO bowler_years (bowler_id, year) VALUES (?, ?)').bind(id, year));
+      if (row.name && row.picked) remember.push([row.name, id]);
       saved++;
     } else if (row.name) {
       stmts.push(db.prepare(
@@ -886,6 +891,7 @@ async function addResults(db, year, data, ctx, opts = {}) {
     }
   }
   if (stmts.length > 1) await db.batch(stmts);
+  for (const [name, id] of remember.slice(0, 200)) await rememberName(db, name, id, `${year} standings`, ctx);
   if (ctx && !opts.quiet) {
     await log(db, ctx, 'scores.upload', 'tournament', year,
       `Saved ${saved} score${saved === 1 ? '' : 's'} to ${year}${parked ? `; ${parked} left without a bowler` : ''}${data.file ? ` from ${String(data.file).slice(0, 80)}` : ''}`);
@@ -928,89 +934,93 @@ async function resolveUnmatched(db, id, data, ctx) {
   if (!b) throw new HttpError(404, 'Bowler not found.');
   await addResults(db, u.year, { rows: [{ bowler_id: bowlerId, event1: u.event1, event2: u.event2, event3: u.event3, total: u.total }] }, ctx, { quiet: true });
   await db.prepare('DELETE FROM unmatched_results WHERE id = ?').bind(id).run();
+  const mem = await rememberName(db, u.name, bowlerId, `${u.year} scores`, ctx);
   if (ctx) await log(db, ctx, 'scores.match', 'bowler', bowlerId,
     `Gave the ${u.year} score for “${u.name}” (total ${u.total ?? '—'}) to ${b.first_name} ${b.last_name}${b.gg_number ? ` #${b.gg_number}` : ''}`);
-  return { ok: true };
+  return { ok: true, suggest_previous: mem.suggest_previous || null };
 }
 
-// ---------- name matching for standings uploads ----------
+// ---------- name matching (see src/names.js) ----------
 
-const NICK_GROUPS = [
-  'barbara barb barbie', 'deborah deb debbie debra debi', 'katherine kathy kathryn kate katie cathy catherine kathleen',
-  'susan sue suzanne susie suzie suzy', 'patricia pat patty patti tricia', 'cynthia cindy', 'elizabeth liz beth betty betsy lisa',
-  'jennifer jen jenny jenn', 'christine chris christina chrissy kristine kris', 'valerie val', 'victoria vicki vicky vickie tori',
-  'teresa terri terry theresa teri', 'margaret peggy peg maggie marge margie meg', 'judith judy judi', 'sandra sandy',
-  'constance connie', 'beverly bev', 'caroline carol carolyn carrie', 'joanne jo joann joan', 'pamela pam', 'rebecca becky becca',
-  'samantha sam', 'jacqueline jackie', 'kimberly kim', 'melissa missy', 'michelle shelly shelley', 'dorothy dot dottie',
-  'abigail abbie abby', 'alexandra alex lexi', 'angela angie angel', 'amanda mandy', 'stephanie steph', 'rosemary rose rosie',
-  'virginia ginny ginger', 'geraldine gerri geri', 'frances fran', 'lorraine lori lorie', 'tamara tamera tammy tami',
-  'annette ann anne annie anna', 'roberta bobbie bobbi', 'gwendolyn gwen', 'sharon shari sherry',
-];
-const NICK = new Map();
-for (const g of NICK_GROUPS) { const names = g.split(' '); for (const n of names) NICK.set(n, new Set(names)); }
-
-const norm = (s) => String(s || '').toLowerCase().replace(/\([^)]*\)/g, ' ').replace(/[^a-z\s-]/g, ' ').replace(/\s+/g, ' ').trim();
-function firstForms(first) {
-  const words = norm(first).split(' ').filter((w) => w.length > 1);
-  const out = new Set(words.slice(0, 1));
-  const inside = String(first || '').match(/\(([^)]*)\)/);
-  if (inside) out.add(norm(inside[1]).split(' ')[0]);
-  for (const w of [...out]) for (const n of NICK.get(w) || []) out.add(n);
-  return out;
+// Every member, scored by src/names.js. Loaded once per request.
+// Years bowled come from everything that proves she was there: the years list, scores, 200 games and titles.
+async function loadNameIndex(db) {
+  const [b, y, r, al] = await db.batch([
+    db.prepare(`SELECT b.id, b.gg_number, b.first_name, b.last_name, b.previous_names, b.status, b.deceased_date, b.qualified_date,
+                       b.email, c.name AS club FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id`),
+    db.prepare(`SELECT bowler_id, year FROM bowler_years
+                UNION SELECT bowler_id, year FROM results
+                UNION SELECT bowler_id, year FROM game_200s WHERE bowler_id IS NOT NULL AND year IS NOT NULL AND score IS NOT NULL
+                UNION SELECT bowler_id, year FROM honors WHERE bowler_id IS NOT NULL AND year IS NOT NULL AND kind IN ('champion', 'game', 'series')`),
+    db.prepare('SELECT bowler_id, year, event1, event2, event3, total FROM results'),
+    db.prepare('SELECT alias_key, bowler_id, alias FROM name_aliases'),
+  ]);
+  const years = new Map(), results = new Map();
+  for (const x of y.results) { if (!years.has(x.bowler_id)) years.set(x.bowler_id, []); years.get(x.bowler_id).push(x.year); }
+  for (const x of r.results) { if (!results.has(x.bowler_id)) results.set(x.bowler_id, {}); results.get(x.bowler_id)[x.year] = x; }
+  const people = b.results.map((p) => ({ ...p, years: years.get(p.id) || [], results: results.get(p.id) || {} }));
+  return buildIndex(people, al.results);
 }
 
+// A person linked a list name to a member: remember it, unless it's already just her own name.
+// Returns { remembered, suggest_previous } where suggest_previous is a last name from the list that isn't one of hers
+// (the screen offers to add it as a previous name).
+async function rememberName(db, rawName, bowlerId, source, ctx) {
+  const key = aliasKey(rawName);
+  if (!key || !bowlerId) return { remembered: false };
+  const b = await db.prepare('SELECT id, first_name, last_name, previous_names FROM bowlers WHERE id = ?').bind(bowlerId).first();
+  if (!b) return { remembered: false };
+  const p = profile(b);
+  const q = parseListName(rawName);
+  const lastOk = [...q.lasts].some((l) => p.current.has(l) || p.previous.has(l));
+  const firstOk = [...q.firsts].some((f) => p.firsts.has(f));
+  const lastWord = String(rawName).includes(',') ? String(rawName).split(',')[0] : String(rawName).trim().split(/\s+/).slice(1).join(' ');
+  const suggest = !lastOk && lastWord.replace(/\([^)]*\)/g, '').trim() ? lastWord.replace(/\([^)]*\)/g, '').trim() : '';
+  if (lastOk && firstOk) return { remembered: false };
+  await db.prepare('INSERT OR IGNORE INTO name_aliases (alias_key, alias, bowler_id, source, created_by) VALUES (?, ?, ?, ?, ?)')
+    .bind(key, clip(String(rawName).trim(), 120), bowlerId, clip(source, 60), ctx ? ctx.name : '').run();
+  return { remembered: true, suggest_previous: suggest ? { bowler_id: b.id, name: `${b.first_name} ${b.last_name}`, previous: suggest } : null };
+}
+
+// "Add Son as a previous name for Kym Lewis?"
+async function addPreviousName(db, ctx, bowlerId, data) {
+  const name = clip(String(data.previous || '').trim(), 60);
+  if (!name) throw new HttpError(400, 'Enter the previous name.');
+  const b = await db.prepare('SELECT id, first_name, last_name, previous_names FROM bowlers WHERE id = ?').bind(bowlerId).first();
+  if (!b) throw new HttpError(404, 'Bowler not found.');
+  const list = String(b.previous_names || '').split(',').map((x) => x.trim()).filter(Boolean);
+  if (list.some((x) => x.toLowerCase() === name.toLowerCase()) || b.last_name.toLowerCase() === name.toLowerCase()) return { ok: true, previous_names: list.join(', ') };
+  list.push(name);
+  await db.prepare("UPDATE bowlers SET previous_names = ?, updated_at = datetime('now') WHERE id = ?").bind(list.join(', '), bowlerId).run();
+  await log(db, ctx, 'bowler.update', 'bowler', bowlerId, `${b.first_name} ${b.last_name}: previous names → ${list.join(', ')}`);
+  return { ok: true, previous_names: list.join(', ') };
+}
+
+// the fields the review screens show for a bowler
+const brief = (p) => (p ? { id: p.id, first_name: p.first_name, last_name: p.last_name, gg_number: p.gg_number, status: p.status, club: p.club } : null);
+
+// Standings upload: one result per name. `match` is filled in when the matcher is sure or it's likely
+// (then `check` says why it should be looked at); otherwise `candidates` holds the best guesses first.
 async function matchNames(db, data) {
   const names = (Array.isArray(data.names) ? data.names : []).slice(0, 1000).map((n) => String(n || '').trim());
   const ggs = Array.isArray(data.ggs) ? data.ggs.map((g) => intOrNull(g)) : [];
+  const clubs = Array.isArray(data.clubs) ? data.clubs.map((c) => String(c || '')) : [];
   const year = intOrNull(data.year);
-  // GG# given in the standings: use it when exactly one bowler has that number
-  const ggMatch = {};
-  const ggList = [...new Set(ggs.filter(Boolean))];
-  for (let i = 0; i < ggList.length; i += 80) {
-    const chunk = ggList.slice(i, i + 80);
-    const { results } = await db.prepare(
-      `SELECT b.id, b.first_name, b.last_name, b.gg_number, b.status, c.name AS club FROM bowlers b
-       LEFT JOIN clubs c ON c.id = b.club_id WHERE b.gg_number IN (${chunk.map(() => '?').join(',')})`
-    ).bind(...chunk).all();
-    for (const r of results) (ggMatch[r.gg_number] ||= []).push(r);
-  }
-  const lasts = new Set();
-  const parsed = names.map((name) => {
-    let words = norm(name.includes(',') ? name.split(',').slice(1).join(' ') + ' ' + name.split(',')[0] : name).split(' ');
-    words = words.filter(Boolean);
-    const last = words.length > 1 ? words[words.length - 1] : '';
-    const first = words[0] || '';
-    if (last) lasts.add(last);
-    return { name, first, last, full_last: words.slice(1).join(' ') };
-  });
-  const lastList = [...lasts];
-  const pool = [];
-  const seenIds = new Set();
-  for (let i = 0; i < lastList.length; i += 40) {
-    const chunk = lastList.slice(i, i + 40);
-    const { results } = await db.prepare(
-      `SELECT b.id, b.first_name, b.last_name, b.previous_names, b.gg_number, b.status, c.name AS club,
-              ${year ? '(SELECT 1 FROM bowler_years y WHERE y.bowler_id = b.id AND y.year = ' + year + ')' : 'NULL'} AS bowled_year
-       FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id
-       WHERE ${chunk.map(() => '(b.last_name LIKE ? OR b.previous_names LIKE ?)').join(' OR ')}`
-    ).bind(...chunk.flatMap((l) => [`%${l}%`, `%${l}%`])).all();
-    for (const r of results) if (!seenIds.has(r.id)) { seenIds.add(r.id); pool.push(r); }
-  }
-  return parsed.map((p, i) => {
-    const byGg = ggs[i] ? ggMatch[ggs[i]] || [] : [];
-    if (byGg.length === 1) return { name: p.name, match: byGg[0], candidates: [], by: 'GG#' };
-    if (!p.last) return { name: p.name, match: null, candidates: byGg };
-    const sameLast = pool.filter((b) => {
-      const ls = [b.last_name, ...String(b.previous_names || '').split(',')].map(norm).filter(Boolean);
-      return ls.some((l) => l === p.last || l === p.full_last || l.split(/[\s-]/).includes(p.last));
-    });
-    let exact = sameLast.filter((b) => firstForms(b.first_name).has(p.first));
-    if (exact.length > 1 && year) { const yb = exact.filter((b) => b.bowled_year); if (yb.length) exact = yb; }
-    if (exact.length > 1) { const alive = exact.filter((b) => b.status !== 'deceased'); if (alive.length) exact = alive; }
-    const strip = ({ previous_names, bowled_year, ...rest }) => rest;
-    if (exact.length === 1) return { name: p.name, match: strip(exact[0]), candidates: [] };
-    const cands = (exact.length ? exact : sameLast).slice(0, 10).map(strip);
-    return { name: p.name, match: null, candidates: cands };
+  const events = Array.isArray(data.events) ? data.events : [];
+  const index = await loadNameIndex(db);
+  const list = matchList(index, names.map((name, i) => ({ name, ctx: { year, gg: ggs[i] ?? null, club: clubs[i] || '', events: events[i] || null } })));
+  return names.map((name, i) => {
+    const m = list[i];
+    const why = Object.fromEntries(m.candidates.map((c) => [c.id, explain(c)]));
+    const match = m.match_id ? { ...brief(index.byId.get(m.match_id)), why: explain(m) } : null;
+    return {
+      name,
+      match,
+      confidence: m.confidence,
+      check: m.confidence === 'likely' || m.warn.some((w) => /already matched|duplicate row/.test(w)) ? explain(m) : '',
+      by: match && m.reasons.includes('GG# matches') ? 'GG#' : undefined,
+      candidates: m.candidates.filter((c) => c.id !== m.match_id).map((c) => ({ ...brief(index.byId.get(c.id)), why: why[c.id] })),
+    };
   });
 }
 
@@ -1151,20 +1161,17 @@ async function cleanupNext(db, params) {
     const u = await db.prepare('SELECT * FROM unmatched_results WHERE id > ? ORDER BY id LIMIT 1').bind(Number(after) || 0).first();
     const left = await db.prepare('SELECT count(*) AS n FROM unmatched_results').first();
     if (!u) return { done: true, left: left.n };
-    let ids = JSON.parse(u.candidates || '[]');
-    // also look again by last name, in case new bowlers were added since the upload
-    const last = norm(u.name).split(' ').pop();
-    if (last) {
-      const { results } = await db.prepare('SELECT id FROM bowlers WHERE last_name LIKE ? OR previous_names LIKE ? LIMIT 15')
-        .bind(`%${last}%`, `%${last}%`).all();
-      ids = [...new Set([...ids, ...results.map((r) => r.id)])];
-    }
-    const people = await bowlerCards(db, ids.slice(0, 15));
-    const first = norm(u.name).split(' ')[0];
-    // best guesses first: same first name, then bowled that year
-    people.sort((x, y) => (firstForms(y.first_name).has(first) - firstForms(x.first_name).has(first))
-      || (y.years.includes(u.year) - x.years.includes(u.year)));
-    return { type, cursor: u.id, item: u, people, left: left.n };
+    // score everyone again with the current matcher (new bowlers may have been added since the upload),
+    // and keep anyone picked as a candidate back then
+    const m = matchName(await loadNameIndex(db), u.name, { year: u.year, events: { event1: u.event1, event2: u.event2, event3: u.event3, total: u.total, otherScoresCount: true } });
+    const score = new Map(m.candidates.map((c) => [c.id, c]));
+    const ids = [...new Set([...m.candidates.map((c) => c.id), ...JSON.parse(u.candidates || '[]')])].slice(0, 15);
+    const people = (await bowlerCards(db, ids)).map((p) => {
+      const c = score.get(p.id);
+      return { ...p, pts: c ? c.pts : -999, why: c ? explain(c) : 'Suggested at upload', best: p.id === m.match_id };
+    });
+    people.sort((x, y) => y.pts - x.pts);
+    return { type, cursor: u.id, item: u, people, confidence: m.confidence, left: left.n };
   }
 
   throw new HttpError(400, 'Unknown cleanup queue.');
@@ -1230,6 +1237,7 @@ async function mergeBowlers(db, data, ctx) {
     db.prepare('UPDATE game_200s SET bowler_id = ? WHERE bowler_id = ?').bind(keep, remove),
     db.prepare('UPDATE OR IGNORE results SET bowler_id = ? WHERE bowler_id = ?').bind(keep, remove),
     db.prepare('UPDATE honors SET bowler_id = ? WHERE bowler_id = ?').bind(keep, remove),
+    db.prepare('UPDATE OR IGNORE name_aliases SET bowler_id = ? WHERE bowler_id = ?').bind(keep, remove),
     db.prepare('DELETE FROM results WHERE bowler_id = ?').bind(remove),
     db.prepare('DELETE FROM bowler_years WHERE bowler_id = ?').bind(remove),
     db.prepare('DELETE FROM not_duplicates WHERE bowler_a = ? OR bowler_b = ?').bind(remove, remove),
@@ -1458,24 +1466,26 @@ async function getApplication(db, id) {
   if (!app) throw new HttpError(404, 'Application not found.');
   delete app.upload_token;
   delete app.ip_hash;
-  const words = app.full_name.trim().split(/\s+/);
-  const first = norm(words[0] || ''), last = norm(words[words.length - 1] || '');
-  const [files, hist, maybe, bowler] = await db.batch([
+  const [files, hist, bowler] = await db.batch([
     db.prepare('SELECT id, name, type, size, created_at FROM application_files WHERE application_id = ? ORDER BY id').bind(id),
     db.prepare("SELECT * FROM activity WHERE target_type = 'application' AND target_id = ? ORDER BY id DESC").bind(id),
-    // possible existing records: returning members, or someone already entered by hand
-    db.prepare(
-      `SELECT b.id, b.gg_number, b.first_name, b.last_name, b.previous_names, b.city, b.email, b.status, b.qualified_date, c.name AS club
-       FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id
-       WHERE (lower(b.last_name) = ? OR lower(b.previous_names) LIKE ?) OR (b.email <> '' AND lower(b.email) = ?)
-       ORDER BY b.last_name LIMIT 40`
-    ).bind(last, `%${last}%`, app.email.toLowerCase()),
     app.bowler_id ? db.prepare('SELECT b.id, b.gg_number, b.first_name, b.last_name, c.name AS club FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id WHERE b.id = ?').bind(app.bowler_id)
       : db.prepare('SELECT NULL'),
   ]);
-  const matches = maybe.results
-    .filter((b) => (app.email && b.email && b.email.toLowerCase() === app.email.toLowerCase()) || firstForms(b.first_name).has(first) || norm(b.first_name).startsWith(first))
-    .slice(0, 8);
+  // possible existing records: returning members, or someone already entered by hand.
+  // Same email first, then the name matcher's suggestions (only ones whose first name fits too).
+  const index = await loadNameIndex(db);
+  const m = matchName(index, app.full_name, { club: app.association });
+  const email = String(app.email || '').toLowerCase();
+  const byEmail = email ? index.all.filter((b) => b.email && b.email.toLowerCase() === email) : [];
+  const seen = new Set();
+  const matches = [
+    ...byEmail.map((b) => ({ b, why: 'Same email' })),
+    ...m.candidates.filter((c) => !c.warn.some((w) => w.startsWith('Different first name'))).map((c) => ({ b: index.byId.get(c.id), why: explain(c) })),
+  ].filter(({ b }) => b && !seen.has(b.id) && seen.add(b.id)).slice(0, 8).map(({ b, why }) => ({
+    id: b.id, gg_number: b.gg_number, first_name: b.first_name, last_name: b.last_name, previous_names: b.previous_names,
+    email: b.email, status: b.status, qualified_date: b.qualified_date, club: b.club, why,
+  }));
   return {
     application: app, files: files.results, history: hist.results, matches,
     bowler: app.bowler_id ? bowler.results[0] || null : null,
@@ -1713,6 +1723,7 @@ async function listHonors(db, params) {
   const year = intOrNull(params.get('year'));
   if (year) { where.push('h.year = ?'); binds.push(year); }
   if (params.get('unlinked') === '1') where.push('h.bowler_id IS NULL');
+  if (params.get('check') === '1') where.push("h.match_note <> ''");
   const q = clip(params.get('q'), 80).toLowerCase().replace(/[%_]/g, '');
   if (q) { where.push("(lower(h.name) LIKE ? OR lower(b.first_name || ' ' || b.last_name) LIKE ? OR lower(h.title) LIKE ? OR lower(h.detail) LIKE ?)"); binds.push(...Array(4).fill(`%${q}%`)); }
   const [list, counts] = await db.batch([
@@ -1721,7 +1732,7 @@ async function listHonors(db, params) {
        LEFT JOIN bowlers b ON b.id = h.bowler_id LEFT JOIN clubs c ON c.id = b.club_id
        WHERE ${where.join(' AND ')} ORDER BY h.year DESC, h.kind, h.title, h.id LIMIT 2000`
     ).bind(...binds),
-    db.prepare("SELECT kind, count(*) AS n, sum(bowler_id IS NULL) AS unlinked FROM honors WHERE kind <> 'bar' GROUP BY kind"),
+    db.prepare("SELECT kind, count(*) AS n, sum(bowler_id IS NULL) AS unlinked, sum(match_note <> '') AS to_check FROM honors WHERE kind <> 'bar' GROUP BY kind"),
   ]);
   return { honors: list.results, counts: counts.results, kinds: HONOR_KINDS };
 }
@@ -1744,7 +1755,8 @@ async function saveHonor(db, ctx, id, data) {
   if (id) {
     before = await db.prepare('SELECT * FROM honors WHERE id = ?').bind(id).first();
     if (!before) throw new HttpError(404, 'Honor not found.');
-    await db.prepare('UPDATE honors SET bowler_id = ?, name = ?, kind = ?, year = ?, title = ?, milestone = ?, score = ?, on_date = ?, detail = ? WHERE id = ?')
+    // saving by hand settles any "check this match" note from an import
+    await db.prepare("UPDATE honors SET bowler_id = ?, name = ?, kind = ?, year = ?, title = ?, milestone = ?, score = ?, on_date = ?, detail = ?, match_note = '' WHERE id = ?")
       .bind(v.bowler_id, v.name, v.kind, v.year, v.title, v.milestone, v.score, v.on_date, v.detail, id).run();
   } else {
     const row = await db.prepare('INSERT INTO honors (bowler_id, name, kind, year, title, milestone, score, on_date, detail, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id')
@@ -1753,10 +1765,12 @@ async function saveHonor(db, ctx, id, data) {
   }
   const who = bowlerId ? await db.prepare('SELECT first_name, last_name FROM bowlers WHERE id = ?').bind(bowlerId).first() : null;
   const whoName = who ? `${who.first_name} ${who.last_name}` : name;
+  let mem = {};
+  if (before && before.name && bowlerId && (before.bowler_id !== bowlerId || before.match_note)) mem = await rememberName(db, before.name, bowlerId, `${v.year || ''} honor`.trim(), ctx);
   const what = [HONOR_KINDS[kind], v.title, v.score != null ? v.score : '', v.year].filter((x) => x !== '' && x != null).join(', ');
   if (bowlerId) await log(db, ctx, before ? 'honor.update' : 'honor.add', 'bowler', bowlerId, `${whoName}: ${before ? (before.bowler_id ? 'updated' : 'linked') : 'added'} honor (${what})`);
   else await log(db, ctx, before ? 'honor.update' : 'honor.add', 'honor', id, `${before ? 'Updated' : 'Added'} honor for ${whoName} (${what})`);
-  return db.prepare('SELECT * FROM honors WHERE id = ?').bind(id).first();
+  return { ...(await db.prepare('SELECT * FROM honors WHERE id = ?').bind(id).first()), suggest_previous: mem.suggest_previous || null };
 }
 
 async function deleteHonor(db, ctx, id) {
@@ -1912,50 +1926,54 @@ async function importPublicHonors(env, ctx) {
     for (const li of g[0].matchAll(/<li[^>]*><strong>([^<]+)<\/strong><span>([^<]*)<\/span><\/li>/g)) hof.push({ year: Number(g[1]), name: li[1].trim(), community: li[2].trim() });
   }
 
-  const { results: people } = await db.prepare(
-    'SELECT b.id, b.first_name, b.last_name, b.previous_names, c.name AS club FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id'
-  ).all();
-  const n = (x) => String(x || '').toLowerCase().replace(/[’'.]/g, '').replace(/\s+/g, ' ').trim();
-  const lastNames = (p) => [p.last_name, ...String(p.previous_names || '').split(',')].map(n).filter(Boolean);
-  function match(full, place) {
-    const words = n(full).split(' ');
-    if (words.length < 2) return null;
-    const first = words[0], last = words.slice(1).join(' ');
-    const initial = first.length === 1;
-    const cands = people.filter((p) => lastNames(p).some((l) => l === last || l.split(/[\s-]/).includes(words[words.length - 1]))
-      && (initial ? n(p.first_name).startsWith(first) : (n(p.first_name).split(' ').includes(first) || firstForms(p.first_name).has(first))));
-    const town = n(place);
-    const sameClub = town ? cands.filter((p) => n(p.club) && (n(p.club).includes(town) || town.includes(n(p.club).replace(/ (co|county)$/, '')))) : [];
-    if (initial) return sameClub.length === 1 ? sameClub[0].id : null;
-    if (cands.length === 1) return cands[0].id;
-    return sameClub.length === 1 ? sameClub[0].id : null;
+  // names go through the shared matcher (src/names.js). Champions also use the year: she should have been a
+  // member then, and having bowled that year helps. Close-but-not-exact matches are linked with a note to check.
+  // All Events scores are checked against her scratch total that year; a doubles partner who matched
+  // lends her club to the other partner.
+  const index = await loadNameIndex(db);
+  function match(full, place, year, extra = {}) {
+    const m = matchName(index, full, { club: place, year: year || null, ...extra });
+    return m.match_id ? { id: m.match_id, sure: m.confidence === 'sure', note: m.confidence === 'likely' ? explain(m) : '' } : { id: null, sure: false, note: '' };
   }
 
   const EV = { singles: 'Singles', doubles: 'Doubles', ae_scratch: 'All Events Scratch', ae_hdcp: 'All Events Handicap' };
   const rows = [];
   for (const h of hof) {
-    const id = h.name.toLowerCase() === 'members' ? null : match(h.name, h.community);
-    rows.push({ bowler_id: id, name: h.name.toLowerCase() === 'members' ? `${h.community} members` : h.name, kind: 'hall_of_fame', year: h.year,
+    const mm = h.name.toLowerCase() === 'members' ? { id: null, note: '' } : match(h.name, h.community);
+    rows.push({ bowler_id: mm.id, match_note: mm.note, name: h.name.toLowerCase() === 'members' ? `${h.community} members` : h.name, kind: 'hall_of_fame', year: h.year,
       title: 'Hall of Fame inductee', score: null, detail: h.community });
   }
   let teams = 0;
   for (const t of champ.titles || []) {
     if (t.event === 'team' || !Array.isArray(t.names)) { teams++; continue; }
     const label = `${EV[t.event] || t.event}, Division ${t.div}${t.tie ? ' (tie)' : ''}`;
+    const assocOf = (i) => t.assocs && (t.assocs.length === t.names.length ? t.assocs[i] : t.assocs[0]);
+    const score = ['ae_scratch', 'ae_hdcp'].includes(t.event) && t.score != null ? { kind: t.event, value: t.score } : null;
+    const found = t.names.map((nm, i) => match(nm, assocOf(i), t.year, score ? { score } : {}));
+    if (t.event === 'doubles') {
+      found.forEach((f, i) => {
+        if (f.sure) return;
+        const mate = found.find((g, j) => j !== i && g.sure);
+        const mateClub = mate && index.byId.get(mate.id)?.club;
+        if (mateClub) found[i] = match(t.names[i], assocOf(i), t.year, { partnerClub: mateClub });
+      });
+    }
     t.names.forEach((nm, i) => {
-      const assoc = t.assocs && (t.assocs.length === t.names.length ? t.assocs[i] : t.assocs[0]);
+      const assoc = assocOf(i);
       const partner = t.event === 'doubles' ? t.names.filter((_, j) => j !== i).join(', ') : '';
-      rows.push({ bowler_id: match(nm, assoc), name: nm, kind: 'champion', year: t.year, title: label, score: t.score ?? null,
+      const mm = found[i];
+      rows.push({ bowler_id: mm.id, match_note: mm.note, name: nm, kind: 'champion', year: t.year, title: label, score: t.score ?? null,
         detail: [assoc, partner && `with ${partner}`].filter(Boolean).join(' · ') });
     });
   }
-  const stmts = rows.map((r) => db.prepare('INSERT INTO honors (bowler_id, name, kind, year, title, score, detail, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-    .bind(r.bowler_id, r.name, r.kind, r.year, r.title, r.score, r.detail, `Import (${ctx.name})`));
+  const stmts = rows.map((r) => db.prepare('INSERT INTO honors (bowler_id, name, kind, year, title, score, detail, match_note, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind(r.bowler_id, r.name, r.kind, r.year, r.title, r.score, r.detail, r.match_note || '', `Import (${ctx.name})`));
   for (let i = 0; i < stmts.length; i += 100) await db.batch(stmts.slice(i, i + 100));
   const linked = rows.filter((r) => r.bowler_id).length;
+  const toCheck = rows.filter((r) => r.match_note).length;
   await log(db, ctx, 'honor.import', 'honor', null,
-    `Imported ${rows.length} honors from the public site (${hof.length} Hall of Fame, ${rows.length - hof.length} champion titles); ${linked} linked to members, ${rows.length - linked} to link by hand`);
-  return { imported: rows.length, linked, unlinked: rows.length - linked, hall_of_fame: hof.length, champions: rows.length - hof.length, teams_skipped: teams };
+    `Imported ${rows.length} honors from the public site (${hof.length} Hall of Fame, ${rows.length - hof.length} champion titles); ${linked} linked to members (${toCheck} to check), ${rows.length - linked} to link by hand`);
+  return { imported: rows.length, linked, to_check: toCheck, unlinked: rows.length - linked, hall_of_fame: hof.length, champions: rows.length - hof.length, teams_skipped: teams };
 }
 
 // ---------- 200 games ----------
@@ -1990,65 +2008,15 @@ async function addYearFrom200(db, bowlerId, year) {
 }
 
 // --- matching names on the old lists ---
-const normWord = (s) => String(s || '').toUpperCase().replace(/[^A-Z]/g, '');
-function listName(name) {
-  // "CULVER (STADELMAN), SARAH" → lasts [CULVER, STADELMAN], first SARAH
-  const [lastPart, firstPart = ''] = String(name || '').split(',');
-  const lasts = new Set();
-  for (const piece of lastPart.split(/[()]/)) {
-    const w = normWord(piece);
-    if (w) lasts.add(w);
-    for (const sub of piece.split(/[-\s]+/)) if (normWord(sub).length > 1) lasts.add(normWord(sub));
-  }
-  const first = normWord(firstPart.replace(/\(.*?\)|'.*?'|".*?"/g, ' ').trim().split(/\s+/)[0]);
-  return { lasts, first };
-}
-function bowlerSurnames(b) {
-  const out = new Set();
-  for (const piece of [b.last_name, ...String(b.previous_names || '').split(',')]) {
-    const w = normWord(piece);
-    if (w) out.add(w);
-    for (const sub of String(piece || '').split(/[-\s]+/)) if (normWord(sub).length > 1) out.add(normWord(sub));
-  }
-  return out;
-}
-
+// Shared matcher (src/names.js) with the list's GG#, club and year. Sure → linked; likely → linked but
+// flagged "Check the match"; otherwise left for a person with the best guesses first.
 async function loadMatcher(db) {
-  const { results } = await db.prepare(
-    'SELECT b.id, b.gg_number, b.first_name, b.last_name, b.previous_names, c.name AS club FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id'
-  ).all();
-  const byGg = new Map(), bySurname = new Map();
-  for (const b of results) {
-    b.surnames = bowlerSurnames(b);
-    b.first = normWord(String(b.first_name || '').split(/\s+/)[0]);
-    b.clubKey = normWord(b.club);
-    if (b.gg_number != null) { if (!byGg.has(b.gg_number)) byGg.set(b.gg_number, []); byGg.get(b.gg_number).push(b); }
-    for (const s of b.surnames) { if (!bySurname.has(s)) bySurname.set(s, []); bySurname.get(s).push(b); }
-  }
-  const nameFits = (b, n) => [...n.lasts].some((l) => b.surnames.has(l));
+  const index = await loadNameIndex(db);
   return function match(row) {
-    const n = listName(row.name);
-    const club = normWord(row.club);
-    const byG = row.gg != null ? byGg.get(Number(row.gg)) || [] : [];
-    if (byG.length === 1) return { bowler_id: byG[0].id, reason: nameFits(byG[0], n) ? '' : 'check_match', candidates: [] };
-    if (byG.length > 1) {
-      let fit = byG.filter((b) => nameFits(b, n));
-      if (fit.length > 1) fit = fit.filter((b) => b.first === n.first);
-      if (fit.length === 1) return { bowler_id: fit[0].id, reason: '', candidates: [] };
-      return { bowler_id: null, reason: 'no_bowler', candidates: byG.map((b) => b.id).slice(0, 8) };
-    }
-    // no GG# on the list (or a GG# nobody has): try the name
-    const seen = new Map();
-    for (const l of n.lasts) for (const b of bySurname.get(l) || []) seen.set(b.id, b);
-    const sameLast = [...seen.values()];
-    const sameName = sameLast.filter((b) => n.first && b.first === n.first);
-    if (sameName.length === 1) {
-      const b = sameName[0];
-      const sure = row.gg == null && club && b.clubKey === club;
-      return { bowler_id: b.id, reason: sure ? '' : 'check_match', candidates: [] };
-    }
-    const cands = (sameName.length ? sameName : sameLast.filter((b) => !n.first || b.first.startsWith(n.first.slice(0, 1)))).slice(0, 8);
-    return { bowler_id: null, reason: 'no_bowler', candidates: cands.map((b) => b.id) };
+    const m = matchName(index, row.name, { gg: row.gg ?? null, club: row.club || '', year: row.year || null });
+    if (m.confidence === 'sure') return { bowler_id: m.match_id, reason: '', candidates: [] };
+    if (m.confidence === 'likely') return { bowler_id: m.match_id, reason: 'check_match', candidates: [] };
+    return { bowler_id: null, reason: 'no_bowler', candidates: m.candidates.map((c) => c.id) };
   };
 }
 
@@ -2227,6 +2195,8 @@ async function update200(db, ctx, id, data) {
     .bind(v.bowler_id, v.year, v.score, v.site, v.note, needs, id).run();
   const yearAdded = !needs ? await addYearFrom200(db, v.bowler_id, v.year) : false;
   await recount200(db, [before.bowler_id, v.bowler_id]);
+  const mem = v.bowler_id && before.list_name && (before.bowler_id !== v.bowler_id || before.needs_data === 'check_match')
+    ? await rememberName(db, before.list_name, v.bowler_id, '200-game list', ctx) : {};
   const after = { ...before, ...v, needs_data: needs };
   const who = await bowlerLabel(db, v.bowler_id) || before.list_name;
   const parts = [];
@@ -2240,7 +2210,7 @@ async function update200(db, ctx, id, data) {
   const summary = `${who}: 200 game ${describe200(after)}: ${parts.join('; ') || 'saved'}`;
   for (const bid of new Set([before.bowler_id, v.bowler_id].filter(Boolean))) await log(db, ctx, 'games200.update', 'bowler', bid, summary);
   if (!before.bowler_id && !v.bowler_id) await log(db, ctx, 'games200.update', 'game200', id, summary);
-  return db.prepare('SELECT * FROM game_200s WHERE id = ?').bind(id).first();
+  return { ...(await db.prepare('SELECT * FROM game_200s WHERE id = ?').bind(id).first()), suggest_previous: mem.suggest_previous || null };
 }
 
 async function delete200(db, ctx, id) {
