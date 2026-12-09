@@ -476,8 +476,8 @@
         </div>`)}
       </form>
       ${isNew ? '' : panel('bowler', 'scores', data.results.length ? `<div class="table-wrap"><table>
-          <thead><tr><th>Year</th><th class="num">Event 1</th><th class="num">Event 2</th><th class="num">Event 3</th><th class="num">Total</th><th>Placing</th><th>Award</th></tr></thead><tbody>
-          ${data.results.map((r) => `<tr><td><a href="#/tournament/${r.year}">${r.year}</a></td><td class="num">${r.event1 ?? ''}</td><td class="num">${r.event2 ?? ''}</td><td class="num">${r.event3 ?? ''}</td><td class="num"><b>${r.total ?? ''}</b></td><td>${esc(r.placing)}</td><td>${esc(r.award)}</td></tr>`).join('')}
+          <thead><tr><th>Year</th><th class="num">Event 1</th><th class="num">Event 2</th><th class="num">Event 3</th><th class="num">Total</th></tr></thead><tbody>
+          ${data.results.map((r) => `<tr><td><a href="#/tournament/${r.year}">${r.year}</a></td><td class="num">${r.event1 ?? ''}</td><td class="num">${r.event2 ?? ''}</td><td class="num">${r.event3 ?? ''}</td><td class="num"><b>${r.total ?? ''}</b></td></tr>`).join('')}
           </tbody></table></div>` : '<div class="card muted">No scores on record yet. Scores come in from a tournament year’s standings.</div>')}
       ${isNew ? '' : panel('bowler', 'honors', `<div id="honorsbox">${bowlerHonorsHtml(data)}</div>`)}
       ${isNew ? '' : panel('bowler', 'games200', `<div id="g200box">${bowler200Html(data)}</div>`)}
@@ -1902,11 +1902,10 @@
 
       ${panel('year', 'scores', t.results.length ? `
         <div class="toolbar"><input id="sfilter" type="search" placeholder="Filter by name, GG# or club" aria-label="Filter scores"><span class="count" id="scount">${t.results.length} bowlers</span></div>
-        <div class="table-wrap scroll"><table><thead><tr><th class="num">#</th><th>Bowler</th><th class="hide-sm">Club</th><th class="num">Event 1</th><th class="num">Event 2</th><th class="num">Event 3</th><th class="num">Total</th><th>Placing</th><th>Award</th><th></th></tr></thead><tbody>
+        <div class="table-wrap scroll"><table><thead><tr><th class="num">#</th><th>Bowler</th><th class="hide-sm">Club</th><th class="num">Event 1</th><th class="num">Event 2</th><th class="num">Event 3</th><th class="num">Total</th><th></th></tr></thead><tbody>
           ${t.results.map((r, i) => `<tr data-r="${r.id}" data-s="${esc(`${r.first_name} ${r.last_name} ${r.gg_number ?? ''} ${r.club || ''}`.toLowerCase())}"><td class="num muted">${i + 1}</td>
             <td><a href="#/bowler/${r.bowler_id}">${esc(r.last_name)}, ${esc(r.first_name)}</a> <span class="muted small">#${esc(r.gg_number ?? '')}</span></td><td class="hide-sm">${esc(r.club || '')}</td>
             <td class="num">${r.event1 ?? ''}</td><td class="num">${r.event2 ?? ''}</td><td class="num">${r.event3 ?? ''}</td><td class="num"><b>${r.total ?? ''}</b></td>
-            <td><input name="placing" value="${esc(r.placing)}" placeholder="—" aria-label="Placing"></td><td><input name="award" value="${esc(r.award)}" placeholder="—" aria-label="Award"></td>
             <td><button type="button" class="danger small del need-edit" title="Delete this score" aria-label="Delete this score">×</button></td></tr>`).join('')}
         </tbody></table></div>` : '<div class="card muted">No scores yet for this year. Use <b>Upload standings</b>.</div>')}
 
@@ -1951,14 +1950,10 @@
       $('#scount').textContent = `${n} of ${t.results.length} bowlers`;
     });
 
-    // placing / award save when you leave the box
+    // Titles and awards live in Honors & awards, not on the score row.
     $$('tr[data-r]').forEach((tr) => {
       const id = tr.dataset.r;
       const r = t.results.find((x) => String(x.id) === id);
-      tr.querySelectorAll('input').forEach((inpEl) => inpEl.addEventListener('change', async () => {
-        r[inpEl.name] = inpEl.value;
-        try { await api(`results/${id}`, { method: 'PUT', body: r }); toast('Saved'); } catch (err) { toast(err.message, true); }
-      }));
       tr.querySelector('.del').addEventListener('click', async () => {
         if (!confirm(`Delete ${r.first_name} ${r.last_name}'s ${year} scores?`)) return;
         try { await api(`results/${id}`, { method: 'DELETE' }); toast('Deleted'); render(); } catch (err) { toast(err.message, true); }
@@ -1991,8 +1986,8 @@
 
     const csvBtn = $('#csv');
     if (csvBtn) csvBtn.addEventListener('click', () => downloadCsv(`gutter-gussie-${year}-scores.csv`,
-      [['GG#', 'Name', 'Club', 'Event 1', 'Event 2', 'Event 3', 'Total', 'Placing', 'Award'],
-        ...t.results.map((r) => [r.gg_number, `${r.first_name} ${r.last_name}`, r.club, r.event1, r.event2, r.event3, r.total, r.placing, r.award])]));
+      [['GG#', 'Name', 'Club', 'Event 1', 'Event 2', 'Event 3', 'Total'],
+        ...t.results.map((r) => [r.gg_number, `${r.first_name} ${r.last_name}`, r.club, r.event1, r.event2, r.event3, r.total])]));
 
     $('#standings').addEventListener('change', (e) => e.target.files[0] && previewStandings(year, e.target.files[0]));
   }

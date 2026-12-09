@@ -856,7 +856,8 @@ function resultValues(row) {
   const given = [e1, e2, e3].filter((v) => v != null).length;
   if (given === 3) total = total ?? e1 + e2 + e3;
   else if (given > 0) total = null; // missed an event: not a full 9 games, so it can't count toward the 27-game average
-  return [e1, e2, e3, total, String(row.placing ?? '').trim(), String(row.award ?? '').trim()];
+  // placing / award are retired (titles live in Honors & awards); always stored empty until the columns are dropped.
+  return [e1, e2, e3, total, '', ''];
 }
 
 // Save standings rows. Each row: { bowler_id, event1, event2, event3, total, placing, award }
