@@ -457,7 +457,7 @@
             </select></div>
             ${f('qualified_date', 'Qualified', { ph: 'YYYY-MM-DD or YYYY' })}${f('qualifying_score', 'Qualifying game / series', { type: 'number' })}
             ${f('status_note', 'Status note', { ph: 'e.g. deceased March 2, 1997' })}
-            ${f('deceased_date', 'Date of passing', { ph: 'YYYY-MM-DD or YYYY' })}
+            ${f('deceased_date', 'Date of passing', { ph: 'YYYY-MM-DD, YYYY-MM or YYYY' })}
             <label class="check"><input type="checkbox" name="original_member"${b.original_member ? ' checked' : ''}> Original Member (OM)</label>
           </div>
           <div class="sub">Contact</div>
