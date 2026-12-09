@@ -249,3 +249,19 @@ body:not(.can-people) .need-people{display:none!important}
 .tabs a:hover{background:var(--lav-light);color:var(--ink)}
 .tabs a[aria-selected=true]{color:var(--purple);border-bottom-color:var(--purple)}
 tr.nform>td{background:var(--lav-light)}
+
+/* ---------- consistency pass (Dec 2026) ---------- */
+/* Top menu: right-aligned on wide screens, but never cut off at the start when it scrolls on phones. */
+.top nav{justify-content:flex-start}
+.top nav > a:first-child{margin-left:auto}
+/* Overview numbers: four across (7 cards = 4 + 3), two across on phones. */
+.cards{grid-template-columns:repeat(4,minmax(0,1fr))}
+@media(max-width:900px){.cards{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:760px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}}
+/* Records hub: three across, so nine tools make three even rows. */
+.queues{grid-template-columns:repeat(3,minmax(0,1fr))}
+@media(max-width:900px){.queues{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:560px){.queues{grid-template-columns:1fr}}
+.nowrap{white-space:nowrap}
+.empty-note{margin:10px 0 0;padding:14px;border:1px dashed var(--border-strong);border-radius:var(--radius);color:var(--muted);text-align:center;font-size:14px}
+.table-wrap[hidden]{display:none}
