@@ -1,8 +1,12 @@
 /* Tournament page → Host sites: Idaho map with every host community pinned, most-visited towns,
-   and a decade-by-decade list. Reads window.GUSSIE_CHAMPIONS.years from champions-data.js.
-   To add a town, give it a [longitude, latitude] in PLACES (the town or lanes it stands for). */
-(function(){
+   and a decade-by-decade list. Host towns come from the Director Portal (Tournaments) through /api/public/hosts,
+   so they're kept in one place. Also fills the "next tournament" lines on the home and Tournament pages.
+   To add a town to the map, give it a [longitude, latitude] in PLACES and a label side in SIDE. */
+(async function(){
 const data=window.GUSSIE_CHAMPIONS,root=document.getElementById('tourney-hosts');if(!data||!root)return;
+let hosts;
+try{const res=await fetch('/api/public/hosts');if(!res.ok)throw 0;hosts=(await res.json()).years}
+catch{document.getElementById('host-summary').textContent='Host sites are not available right now. Please try again later.';return}
 
 const PLACES={"Ada County":[-116.39,43.61],"Bear Lake":[-111.33,42.32],"Blackfoot":[-112.34,43.19],"Buhl":[-114.76,42.6],"Caldwell":[-116.69,43.66],"Challis":[-114.23,44.5],"Emmett":[-116.5,43.87],"Filer":[-114.5,42.5],"Gooding":[-114.71,42.94],"Grangeville":[-116.12,45.93],"Homedale":[-116.94,43.62],"Jerome":[-114.52,42.72],"Lincoln County":[-114.41,42.94],"Lost River":[-113.3,43.63],"Malad":[-112.25,42.19],"McCall":[-116.1,44.91],"Mini-Cassia":[-113.79,42.54],"Mountain Home":[-115.69,43.13],"Nyssa":[-116.99,43.88],"Power County":[-112.86,42.78],"Preston":[-111.88,42.1],"Salmon":[-113.92,45.18],"Soda Springs":[-111.6,42.65],"Weiser":[-116.97,44.25],"Wood River":[-114.32,43.52]};
 /* Filer is nudged slightly southeast so its pin does not cover Buhl's. */
@@ -21,8 +25,14 @@ const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 /* "Ada County (Meridian Lanes)" → place "Ada County", venue "Meridian Lanes". */
 const champYears=new Set(data.titles.map(t=>t.year)),latest=Math.max(...champYears);
-const rows=data.years.slice().sort((a,b)=>a.year-b.year).map(y=>{const m=(y.host||'').match(/^(.*?)\s*\((.+)\)$/);
- return {...y,label:y.span||String(y.year),place:m?m[1]:y.host||null,venue:m?m[2]:null,upcoming:y.year>latest}});
+const rows=hosts.slice().sort((a,b)=>a.year-b.year).map(y=>({year:y.year,annual:y.annual,label:y.label||String(y.year),
+ place:y.cancelled?null:y.host||null,venue:null,confirm:!!y.to_confirm,upcoming:y.year>latest,
+ note:y.cancelled?(y.note||'Cancelled'):'',detail:y.cancelled?'':y.note||''}));
+
+/* "Next tournament" lines on the home and Tournament pages. */
+const nextUp=rows.find(r=>r.upcoming&&r.place);
+if(nextUp){const h=document.getElementById('home-next');if(h)h.textContent=`Next up: ${nextUp.place}, ${nextUp.year}`;
+ const t=document.getElementById('next-tourney');if(t)t.textContent=`The ${nextUp.annual?ordinal(nextUp.annual)+' annual ':''}tournament is in ${nextUp.place} in ${nextUp.year}. Dates, fees, and entry details will be posted when available.`}
 const visits={};rows.forEach(r=>{if(r.place)(visits[r.place]=visits[r.place]||[]).push(r)});
 const pastCount=p=>visits[p].filter(r=>!r.upcoming).length;
 const RESULTS=new Set([...document.querySelectorAll('[data-results-pick]')].map(b=>+b.dataset.resultsPick));
@@ -46,7 +56,7 @@ decades.forEach((rs,d)=>{const sec=el('div','host-decade');sec.append(el('h3',nu
  rs.forEach(r=>{const li=el('li','host-row'+(r.upcoming?' upcoming':'')+(!r.place?' quiet':''));
   const body=[el('span','host-year',r.label)],name=el('span','host-name');
   if(r.place){name.append(el('strong',null,r.place));const sub=[r.annual?ordinal(r.annual)+' annual':null,r.venue,r.detail].filter(Boolean).join(' · ');if(sub)name.append(el('small',null,sub))}
-  else{name.append(el('strong',null,r.note?'No tournament':'Host not yet confirmed'),el('small',null,r.note?r.note.replace(/^No tournament due to/,'Cancelled due to').replace(/COVID$/,'COVID-19'):r.detail||''))}
+  else{name.append(el('strong',null,r.note?'No tournament':'Host not yet confirmed'),el('small',null,r.note||r.detail||''))}
   body.push(name);
   if(r.place){const pick=el('button','host-pick');pick.type='button';pick.dataset.place=r.place;pick.setAttribute('aria-label',`${r.label}, ${r.place}. Show on the map.`);pick.append(...body);li.append(pick)}else li.append(...body);
   const links=el('span','host-links');

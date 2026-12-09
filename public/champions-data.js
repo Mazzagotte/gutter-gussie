@@ -1,74 +1,15 @@
 /* Idaho Gutter Gussie Club — tournament champions.
  * Used by champions.js on the Tournament page (#tourney-champions).
  *
- * To add a year: add a line to `years` (newest first), then one line per title to `titles`.
+ * Host towns live in the Director Portal (Tournaments) and reach the site through /api/public/hosts.
+ * To add a year's champions: add one line per title to `titles`.
  *   event: singles | doubles | team | ae_scratch | ae_hdcp      div: 1 or 2
  *   names: bowlers in the order listed (doubles use first initials, as on the record)
  *   assocs: local associations, one per bowler or one for the whole pair/team
  *   tie: true when two bowlers shared a title
- * years: older years carry only a host (from the 200-game lists). `span` replaces the year label (e.g. a decade when the year is unknown),
- *   `detail` adds a short line, `confirm: true` tags a host still to be confirmed, and a year with no host shows as not yet confirmed.
  * Names and spellings are copied from the club's Champions spreadsheet as provided.
  */
 window.GUSSIE_CHAMPIONS={
-years:[
- {"year":2028,"annual":72,"host":"Ada County"},
- {"year":2027,"annual":71,"host":"Jerome"},
- {"year":2026,"annual":70,"host":"Malad","entries":68},
- {"year":2025,"annual":69,"host":"Caldwell","entries":83},
- {"year":2024,"annual":68,"host":"Buhl","entries":80},
- {"year":2023,"annual":67,"host":"Blackfoot","entries":78},
- {"year":2022,"annual":66,"host":"Emmett","entries":72},
- {"year":2021,"annual":65,"host":"Grangeville","entries":48},
- {"year":2020,"note":"No tournament due to COVID"},
- {"year":2019,"annual":64,"host":"Challis","entries":66},
- {"year":2018,"annual":63,"host":"Salmon","entries":56},
- {"year":2017,"annual":62,"host":"Bear Lake","entries":64},
- {"year":2016,"annual":61,"host":"Blackfoot","entries":69},
- {"year":2015,"annual":60,"host":"Caldwell","entries":76},
- {"year":2014,"annual":59,"host":"Emmett","entries":74},
- {"year":2013,"annual":58,"host":"Buhl","entries":74},
- {"year":2012,"annual":57,"host":"Jerome","entries":75},
- {"year":2011,"host":"Malad"},
- {"year":2010,"host":"Preston"},
- {"year":2009,"host":"Mountain Home"},
- {"year":2008,"host":"Homedale"},
- {"year":2007,"host":"Challis"},
- {"year":2006,"host":"Buhl"},
- {"year":2005,"host":"Blackfoot"},
- {"year":2004,"host":"Bear Lake"},
- {"year":2003,"host":"Soda Springs"},
- {"year":2002,"host":"Wood River"},
- {"year":2001,"host":"Weiser"},
- {"year":2000,"host":"Salmon"},
- {"year":1999,"host":"Preston"},
- {"year":1998,"host":"Power County"},
- {"year":1997,"host":"Nyssa","detail":"Nyssa, Oregon"},
- {"year":1996,"host":"Mountain Home"},
- {"year":1995,"host":"Lincoln County"},
- {"year":1994,"host":"Mini-Cassia"},
- {"year":1993,"host":"McCall"},
- {"year":1992,"host":"Malad"},
- {"year":1991,"host":"Lost River"},
- {"year":1990,"host":"Jerome"},
- {"year":1989,"host":"Homedale"},
- {"year":1988,"host":"Grangeville"},
- {"year":1987,"host":"Gooding"},
- {"year":1986,"host":"Filer"},
- {"year":1985,"host":"Emmett"},
- {"year":1984,"host":"Challis"},
- {"year":1983,"host":"Buhl"},
- {"year":1982,"host":"Blackfoot"},
- {"year":1981,"host":"Bear Lake"},
- {"year":1980,"host":"Wood River"},
- {"year":1979,"span":"1970s","host":"Weiser","confirm":true},
- {"year":1977,"host":"Soda Springs","confirm":true},
- {"year":1974,"host":"Power County","confirm":true},
- {"year":1973,"host":"Blackfoot","confirm":true},
- {"year":1968,"host":"Malad"},
- {"year":1963,"host":"Homedale","confirm":true},
- {"year":1957,"detail":"The first club tournament"},
-],
 titles:[
  {"year":2026,"event":"singles","div":1,"score":716,"names":["Alyssa Herndon","Shaylin Ridener"],"assocs":["Pocatello","Idaho Falls"],"tie":true},
  {"year":2026,"event":"singles","div":2,"score":769,"names":["Kindra MacFee","Abra Kirby"],"assocs":["Blackfoot","Pocatello"],"tie":true},
