@@ -72,6 +72,16 @@
   }
 
   let toastTimer;
+  // After a hand match where the list used a last name she isn't known by: offer to add it as a previous name,
+  // so that name finds her everywhere (search, every import), not just this exact spelling.
+  async function offerPrevious(res) {
+    const sp = res && res.suggest_previous;
+    if (!sp || !sp.previous) return;
+    if (!confirm(`The list says “${sp.previous}”. Add ${sp.previous} as a previous name for ${sp.name}?`)) return;
+    try { await api(`bowlers/${sp.bowler_id}/previous-name`, { method: 'POST', body: { previous: sp.previous } }); toast(`Added ${sp.previous} as a previous name`); }
+    catch (err) { toast(err.message, true); }
+  }
+
   function toast(msg, isError = false) {
     const t = document.getElementById('toast');
     t.textContent = msg;
@@ -920,6 +930,7 @@
             ${d.matches.length ? `<p class="small muted" style="margin-bottom:6px">Already in the records? (a returning member, or someone entered by hand)</p>
               ${d.matches.map((m) => `<label class="choice"><input type="radio" name="target" value="${m.id}"><span><b>${esc(fullName(m))}</b>${m.gg_number ? ` #${esc(m.gg_number)}` : ''}
                 <span class="small muted">· ${esc(m.club || 'no club')}${m.qualified_date ? ` · qualified ${esc(m.qualified_date)}` : ''}${m.status ? ` · ${esc(m.status)}` : ''}${m.email && m.email.toLowerCase() === a.email.toLowerCase() ? ' · <b>same email</b>' : ''}</span>
+                ${m.why ? `<span class="small muted" style="display:block">${esc(m.why)}</span>` : ''}
                 <a href="#/bowler/${m.id}" target="_blank" rel="noopener" class="small">open</a></span></label>`).join('')}` : ''}
             <label class="choice on"><input type="radio" name="target" value="new" checked><span><b>Make a new bowler record</b></span></label>
             <div id="newrec" class="grid two-col" style="margin:8px 0">
@@ -1153,33 +1164,36 @@
 
   async function honorsPage(query) {
     setNav('records');
-    const kind = query.get('kind') || '', q = query.get('q') || '', unlinked = query.get('unlinked') === '1';
-    const d = await api(`honors?kind=${kind}&q=${encodeURIComponent(q)}${unlinked ? '&unlinked=1' : ''}`);
+    const kind = query.get('kind') || '', q = query.get('q') || '', unlinked = query.get('unlinked') === '1', check = query.get('check') === '1';
+    const d = await api(`honors?kind=${kind}&q=${encodeURIComponent(q)}${unlinked ? '&unlinked=1' : ''}${check ? '&check=1' : ''}`);
     const cnt = Object.fromEntries(d.counts.map((c) => [c.kind, c]));
     const totalUnlinked = d.counts.reduce((s2, c) => s2 + (c.unlinked || 0), 0);
+    const totalCheck = d.counts.reduce((s2, c) => s2 + (c.to_check || 0), 0);
     app.innerHTML = `
       <div class="pagehead"><div class="title"><a class="crumb" href="#/records">← Records</a><h1>Honors &amp; awards</h1></div>
         <div class="row"><button type="button" class="ghost small" id="hcsv">Download CSV</button><button type="button" class="need-edit" id="hadd">+ Add an honor</button></div></div>
       ${can('people') && !cnt.hall_of_fame && !cnt.champion ? `<div class="note">The Hall of Fame and past champions are typed into the public website. <button type="button" class="small" id="himport">Import them here</button>
-        <span class="small">Each is linked to the member’s record when the name matches one person; the rest are marked “not linked” for you to link.</span></div>` : ''}
+        <span class="small">Each is linked to the member’s record when the name clearly fits one person (nicknames, maiden names, club and year all count). Close spellings are linked but marked “check”; the rest are marked “not linked” for you to link.</span></div>` : ''}
       <div id="hbox"></div>
       <div class="tabs" role="tablist">${[['', 'All'], ['hall_of_fame', 'Hall of Fame'], ['champion', 'Champions'], ['series', 'High series'], ['other', 'Other']]
         .map(([k, l]) => `<button type="button" role="tab" data-k="${k}" aria-selected="${k === kind}">${l}${k && cnt[k] ? ` <span class="n">${fmtNum(cnt[k].n)}</span>` : ''}</button>`).join('')}</div>
       <div class="toolbar"><input id="hq" type="search" value="${esc(q)}" placeholder="Search name, title or details" aria-label="Search honors">
         ${totalUnlinked ? `<label class="check nowrap" style="margin:0;flex:none"><input type="checkbox" id="hun"${unlinked ? ' checked' : ''}> Only not linked to a member (${totalUnlinked})</label>` : ''}
+        ${totalCheck ? `<label class="check nowrap" style="margin:0;flex:none"><input type="checkbox" id="hchk"${check ? ' checked' : ''}> Only matches to check (${totalCheck})</label>` : ''}
         <span class="count">${d.honors.length} shown</span></div>
       ${d.honors.length ? `<div class="table-wrap scroll"><table><thead><tr><th>Year</th><th>Honor</th><th>Member</th><th class="hide-sm">Details</th><th class="num">Score</th><th class="need-edit"></th></tr></thead><tbody>
         ${d.honors.map((h) => `<tr data-h="${h.id}"><td>${h.year ?? ''}</td><td><span class="tag ${h.kind === 'hall_of_fame' ? 'gold' : h.kind === 'champion' ? 'green' : ''}">${esc(HONOR_LABEL[h.kind] || h.kind)}</span> ${esc(h.title)}</td>
-          <td>${honorWho(h)}</td><td class="hide-sm small">${esc(h.detail)}${h.on_date ? ` <span class="muted">${esc(h.on_date)}</span>` : ''}</td><td class="num">${h.score ?? ''}</td>
+          <td>${honorWho(h)}${h.match_note ? `<div class="small"><span class="tag gold">Check</span> <span class="muted">${esc(h.match_note)}</span></div>` : ''}</td><td class="hide-sm small">${esc(h.detail)}${h.on_date ? ` <span class="muted">${esc(h.on_date)}</span>` : ''}</td><td class="num">${h.score ?? ''}</td>
           <td class="need-edit"><button type="button" class="ghost small hedit">${h.bowler_id ? 'Edit' : 'Link / edit'}</button></td></tr>`).join('')}
       </tbody></table></div>` : `<div class="card muted">${q || kind ? 'Nothing matches.' : 'No honors recorded yet. Use “Add an honor”.'}</div>`}`;
-    const go = (k = kind, qq = $('#hq').value.trim(), un = $('#hun') ? $('#hun').checked : false) => {
-      location.hash = `#/honors?kind=${k}${qq ? `&q=${encodeURIComponent(qq)}` : ''}${un ? '&unlinked=1' : ''}`;
+    const go = (k = kind, qq = $('#hq').value.trim(), un = $('#hun') ? $('#hun').checked : false, ck = $('#hchk') ? $('#hchk').checked : false) => {
+      location.hash = `#/honors?kind=${k}${qq ? `&q=${encodeURIComponent(qq)}` : ''}${un ? '&unlinked=1' : ''}${ck ? '&check=1' : ''}`;
     };
     $$('[data-k]').forEach((b) => b.addEventListener('click', () => go(b.dataset.k)));
     let t; $('#hq').addEventListener('input', () => { clearTimeout(t); t = setTimeout(() => go(), 500); });
     if (q) { const el = $('#hq'); el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
     if ($('#hun')) $('#hun').addEventListener('change', () => go());
+    if ($('#hchk')) $('#hchk').addEventListener('change', () => go());
     $('#hcsv').addEventListener('click', () => downloadCsv('gutter-gussie-honors.csv', [['Year', 'Kind', 'Title', 'Member', 'GG#', 'Club', 'Score', 'Date', 'Details'],
       ...d.honors.map((h) => [h.year, HONOR_LABEL[h.kind], h.title, h.bowler_id ? `${h.first_name} ${h.last_name}` : h.name, h.gg_number, h.club, h.score, h.on_date, h.detail])]));
     const open = (h) => {
@@ -1190,7 +1204,7 @@
       $('#hcancel').addEventListener('click', () => { $('#hbox').innerHTML = ''; });
       $('#hf').addEventListener('submit', async (e) => {
         e.preventDefault();
-        try { await api(h.id ? `honors/${h.id}` : 'honors', { method: h.id ? 'PUT' : 'POST', body: f.read() }); toast('Saved'); render(); } catch (err) { toast(err.message, true); }
+        try { const res = await api(h.id ? `honors/${h.id}` : 'honors', { method: h.id ? 'PUT' : 'POST', body: f.read() }); toast('Saved'); await offerPrevious(res); render(); } catch (err) { toast(err.message, true); }
       });
       const del = $('#hdel');
       if (del) del.addEventListener('click', async () => { if (!confirm('Remove this honor?')) return; try { await api(`honors/${h.id}`, { method: 'DELETE' }); toast('Removed'); render(); } catch (err) { toast(err.message, true); } });
@@ -1203,8 +1217,8 @@
       imp.disabled = true;
       try {
         const r = await api('honors/import', { method: 'POST', body: {} });
-        toast(`Imported ${r.imported}: ${r.linked} linked, ${r.unlinked} to link`);
-        location.hash = r.unlinked ? '#/honors?unlinked=1' : '#/honors';
+        toast(`Imported ${r.imported}: ${r.linked} linked${r.to_check ? ` (${r.to_check} to check)` : ''}, ${r.unlinked} to link`);
+        location.hash = r.to_check ? '#/honors?check=1' : r.unlinked ? '#/honors?unlinked=1' : '#/honors';
         render();
       } catch (err) { toast(err.message, true); imp.disabled = false; }
     });
@@ -1256,7 +1270,7 @@
       $('#hcancel').addEventListener('click', () => { $('#bhbox').innerHTML = ''; });
       $('#hf').addEventListener('submit', async (e) => {
         e.preventDefault();
-        try { await api(h.id ? `honors/${h.id}` : 'honors', { method: h.id ? 'PUT' : 'POST', body: f.read(Number(id)) }); toast('Saved'); render(); } catch (err) { toast(err.message, true); }
+        try { const res = await api(h.id ? `honors/${h.id}` : 'honors', { method: h.id ? 'PUT' : 'POST', body: f.read(Number(id)) }); toast('Saved'); await offerPrevious(res); render(); } catch (err) { toast(err.message, true); }
       });
       const del = $('#hdel');
       if (del) del.addEventListener('click', async () => { if (!confirm('Remove this honor?')) return; try { await api(`honors/${h.id}`, { method: 'DELETE' }); render(); } catch (err) { toast(err.message, true); } });
@@ -1316,7 +1330,7 @@
       const read = () => { const f = $('#g2f'); return { bowler_id: Number(id), year: f.year.value, score: f.score.value, site: f.site.value, note: f.note.value }; };
       const save = async (settled) => {
         try {
-          if (g.id) await api(`games200/${g.id}`, { method: 'PUT', body: { ...read(), settled } });
+          if (g.id) await offerPrevious(await api(`games200/${g.id}`, { method: 'PUT', body: { ...read(), settled } }));
           else await api('games200', { method: 'POST', body: read() });
           toast('Saved'); render();
         } catch (err) { toast(err.message, true); }
@@ -1458,7 +1472,7 @@
     $('#nq').addEventListener('submit', (e) => { e.preventDefault(); location.hash = `#/needs?${new URLSearchParams({ reason, q: e.target.q.value.trim() })}`; });
     const rowOf = (el) => d.rows.find((g) => String(g.id) === el.closest('tr').dataset.g);
     const put = async (g, body, msg) => {
-      try { await api(`games200/${g.id}`, { method: 'PUT', body }); toast(msg); render(); } catch (err) { toast(err.message, true); }
+      try { const res = await api(`games200/${g.id}`, { method: 'PUT', body }); toast(msg); await offerPrevious(res); render(); } catch (err) { toast(err.message, true); }
     };
     $$('.npick').forEach((btn) => btn.addEventListener('click', () => {
       const g = rowOf(btn);
@@ -1807,7 +1821,8 @@
         <thead><tr><th></th><th>Possible bowler</th><th class="num">GG#</th><th class="hide-sm">Club</th><th class="hide-sm">Qualified</th><th>Bowled</th></tr></thead><tbody>
         ${d.people.map((p) => `<tr data-p="${p.id}">
           <td><button type="button" class="small pickher">This is her</button></td>
-          <td><a href="#/bowler/${p.id}" target="_blank" rel="noopener">${esc(fullName(p))}</a>${p.previous_names ? ` <span class="muted small">(${esc(p.previous_names)})</span>` : ''}${p.status === 'deceased' ? ' <span class="tag">Deceased</span>' : ''}</td>
+          <td><a href="#/bowler/${p.id}" target="_blank" rel="noopener">${esc(fullName(p))}</a>${p.previous_names ? ` <span class="muted small">(${esc(p.previous_names)})</span>` : ''}${p.status === 'deceased' ? ' <span class="tag">Deceased</span>' : ''}${p.best ? ` <span class="tag ${d.confidence === 'sure' ? 'green' : 'gold'}">Best guess</span>` : ''}
+            ${p.why ? `<div class="small muted">${esc(p.why)}</div>` : ''}</td>
           <td class="num">${esc(p.gg_number ?? '—')}</td><td class="hide-sm">${esc(p.club || '—')}</td><td class="hide-sm">${esc(p.qualified_date || '—')}</td>
           <td>${p.years.includes(u.year) ? `<span class="tag green">Bowled ${u.year}</span> ` : ''}<span class="small muted">${esc(yearsSummary(p))}</span></td></tr>`).join('')
           || '<tr><td colspan="6" class="muted">No one with a similar name. Search below or add her as a new bowler.</td></tr>'}
@@ -1826,7 +1841,7 @@
             <button type="button" class="danger small" id="drop">Remove this score</button></div></div>
       </div>`;
     const assign = async (bid) => {
-      try { await api(`unmatched/${u.id}/resolve`, { method: 'POST', body: { bowler_id: Number(bid) } }); toast('Score added'); goQueue('unmatched', d.cursor); } catch (err) { toast(err.message, true); }
+      try { const res = await api(`unmatched/${u.id}/resolve`, { method: 'POST', body: { bowler_id: Number(bid) } }); toast('Score added'); await offerPrevious(res); goQueue('unmatched', d.cursor); } catch (err) { toast(err.message, true); }
     };
     $('#q-skip').addEventListener('click', () => goQueue('unmatched', d.cursor));
     $$('tr[data-p] .pickher').forEach((btn) => btn.addEventListener('click', () => assign(btn.closest('tr').dataset.p)));
@@ -1970,7 +1985,7 @@
     $$('tr[data-u]').forEach((tr) => {
       const uid = tr.dataset.u;
       const resolve = async (bid) => {
-        try { await api(`unmatched/${uid}/resolve`, { method: 'POST', body: { bowler_id: Number(bid) } }); toast('Score added to bowler'); render(); } catch (err) { toast(err.message, true); }
+        try { const res = await api(`unmatched/${uid}/resolve`, { method: 'POST', body: { bowler_id: Number(bid) } }); toast('Score added to bowler'); await offerPrevious(res); render(); } catch (err) { toast(err.message, true); }
       };
       tr.querySelectorAll('.pick').forEach((btn) => btn.addEventListener('click', () => resolve(btn.dataset.b)));
       tr.querySelector('.dismiss').addEventListener('click', async () => {
@@ -2032,24 +2047,26 @@
       let body = headerRow >= 0 ? rows.slice(headerRow + 1) : rows;
       let col = {
         name: findCol(headers, [/^name$/, /bowler/, /name/]), first: findCol(headers, [/^first/]), last: findCol(headers, [/^last/]),
-        gg: findCol(headers, [/^gg/, /gussie/]), e1: findCol(headers, [/event1/, /^e1$/, /game1|series1/]),
+        gg: findCol(headers, [/^gg/, /gussie/]), club: findCol(headers, [/^club/, /assoc/, /local/]), e1: findCol(headers, [/event1/, /^e1$/, /game1|series1/]),
         e2: findCol(headers, [/event2/, /^e2$/, /game2|series2/]), e3: findCol(headers, [/event3/, /^e3$/, /game3|series3/]),
         total: findCol(headers, [/total/, /scratch/, /allevents/]),
       };
       if (headerRow < 0) { // no header row: assume Name, Event 1, Event 2, Event 3, Total (like the old Averages sheets)
-        col = { name: 0, first: -1, last: -1, gg: -1, e1: 1, e2: 2, e3: 3, total: 4 };
+        col = { name: 0, first: -1, last: -1, gg: -1, club: -1, e1: 1, e2: 2, e3: 3, total: 4 };
       }
       if (col.name < 0 && (col.first < 0 || col.last < 0)) throw new Error('Couldn’t find a Name column (or First and Last columns).');
       const num = (v) => { const n = Number(String(v ?? '').replace(/,/g, '')); return v === '' || v == null || !Number.isFinite(n) ? null : Math.trunc(n); };
       const items = body.map((r) => ({
         name: col.name >= 0 ? String(r[col.name] ?? '').trim() : `${r[col.first] ?? ''} ${r[col.last] ?? ''}`.trim(),
         gg: col.gg >= 0 ? num(r[col.gg]) : null,
+        club: col.club >= 0 ? String(r[col.club] ?? '').trim() : '',
         event1: col.e1 >= 0 ? num(r[col.e1]) : null, event2: col.e2 >= 0 ? num(r[col.e2]) : null,
         event3: col.e3 >= 0 ? num(r[col.e3]) : null, total: col.total >= 0 ? num(r[col.total]) : null,
       })).filter((x) => x.name && !/^name$/i.test(x.name));
       if (!items.length) throw new Error('No bowlers found in that file.');
-      const matches = await api('match', { method: 'POST', body: { year, names: items.map((x) => x.name), ggs: items.map((x) => x.gg) } });
-      items.forEach((x, i) => { x.match = matches[i].match; x.candidates = matches[i].candidates; x.by = matches[i].by; });
+      const matches = await api('match', { method: 'POST', body: { year, names: items.map((x) => x.name), ggs: items.map((x) => x.gg), clubs: items.map((x) => x.club),
+        events: items.map((x) => ({ event1: x.event1, event2: x.event2, event3: x.event3, total: x.total })) } });
+      items.forEach((x, i) => { x.match = matches[i].match; x.candidates = matches[i].candidates; x.by = matches[i].by; x.check = matches[i].check; });
       drawPreview(year, items, sheetName);
     } catch (err) {
       box.innerHTML = `<div class="note red">${esc(err.message)}</div>`;
@@ -2059,16 +2076,17 @@
   function drawPreview(year, items, sheetName) {
     const box = $('#preview');
     const matched = items.filter((x) => x.match).length;
+    const toCheck = items.filter((x) => x.match && x.check).length;
     box.innerHTML = `
       <div class="spread" style="margin:12px 0 8px"><h3>Check the matches · sheet “${esc(sheetName)}”</h3>
-        <span><span class="tag green">${matched} matched</span><span class="tag red">${items.length - matched} need a pick</span></span></div>
-      <p class="muted small">Rows left without a bowler are kept under “Without a bowler” so they aren’t lost.</p>
+        <span><span class="tag green">${matched - toCheck} matched</span>${toCheck ? `<span class="tag gold">${toCheck} to double-check</span>` : ''}<span class="tag red">${items.length - matched} need a pick</span></span></div>
+      <p class="muted small">Gold rows were matched on a close spelling, nickname-like name or GG# alone: the reason is under the name. Pick someone else if it’s wrong. Rows left without a bowler are kept under “Without a bowler” so they aren’t lost.</p>
       <div class="table-wrap scroll"><table><thead><tr><th>Name in file</th><th class="num">E1</th><th class="num">E2</th><th class="num">E3</th><th class="num">Total</th><th>Bowler</th></tr></thead><tbody>
-      ${items.map((x, i) => `<tr><td>${esc(x.name)}${x.gg ? ` <span class="muted small">#${x.gg}</span>` : ''}</td>
+      ${items.map((x, i) => `<tr${x.match && x.check ? ' style="background:#fdf6e3"' : ''}><td>${esc(x.name)}${x.gg ? ` <span class="muted small">#${x.gg}</span>` : ''}${x.check ? `<div class="small muted">Check: ${esc(x.check)}</div>` : ''}</td>
         <td class="num">${x.event1 ?? ''}</td><td class="num">${x.event2 ?? ''}</td><td class="num">${x.event3 ?? ''}</td><td class="num"><b>${x.total ?? ''}</b></td>
         <td><select data-i="${i}">
           <option value="">— Not matched —</option>
-          ${(x.match ? [x.match] : []).concat(x.candidates || []).map((c) => `<option value="${c.id}"${x.match && x.match.id === c.id ? ' selected' : ''}>${esc(fullName(c))} #${esc(c.gg_number ?? '?')} · ${esc(c.club || '')}${c.status === 'deceased' ? ' (deceased)' : ''}</option>`).join('')}
+          ${(x.match ? [x.match] : []).concat(x.candidates || []).map((c) => `<option value="${c.id}"${x.match && x.match.id === c.id ? ' selected' : ''}>${esc(fullName(c))} #${esc(c.gg_number ?? '?')} · ${esc(c.club || '')}${c.status === 'deceased' ? ' (deceased)' : ''}${c.why && !(x.match && x.match.id === c.id) ? ` — ${esc(c.why)}` : ''}</option>`).join('')}
         </select></td></tr>`).join('')}
       </tbody></table></div>
       <div class="row"><button type="button" id="savestandings">Save ${items.length} rows to ${year}</button><button type="button" class="ghost" id="cancelstandings">Cancel</button></div>`;
@@ -2083,7 +2101,9 @@
       const rows = items.map((x) => {
         const id = x.chosen !== undefined ? x.chosen : x.match && x.match.id;
         const base = { event1: x.event1, event2: x.event2, event3: x.event3, total: x.total };
-        return id ? { bowler_id: id, ...base } : { name: x.name, candidates: (x.candidates || []).map((c) => c.id), ...base };
+        // picked: a person chose her, or confirmed a match marked to check, so the name is remembered for next time
+        const picked = x.chosen !== undefined || !!x.check;
+        return id ? { bowler_id: id, name: x.name, picked, ...base } : { name: x.name, candidates: (x.candidates || []).map((c) => c.id), ...base };
       });
       try {
         const res = await api(`tournaments/${year}/results`, { method: 'POST', body: { rows } });
