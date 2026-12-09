@@ -50,3 +50,11 @@ document.querySelector('.wizard-heading>div>p').textContent='Application sent.'}
 catch(e){sendBtn.disabled=false
 if(!showFieldProblem(e))say(e.message+' If this keeps happening, email the club.',true)
 else say('')}})})()
+
+/* Results archive year picker */
+;(()=>{const tabs=[...document.querySelectorAll('[data-results-pick]')];if(!tabs.length)return;
+const pick=y=>{tabs.forEach(t=>{const on=t.dataset.resultsPick===y;t.setAttribute('aria-selected',on);t.tabIndex=on?0:-1});
+document.querySelectorAll('[data-results-year]').forEach(l=>l.hidden=l.dataset.resultsYear!==y)};
+tabs.forEach((t,i)=>{t.addEventListener('click',()=>pick(t.dataset.resultsPick));
+t.addEventListener('keydown',e=>{const d=e.key==='ArrowRight'?1:e.key==='ArrowLeft'?-1:0;if(!d)return;e.preventDefault();const n=tabs[(i+d+tabs.length)%tabs.length];n.focus();pick(n.dataset.resultsPick)})});
+pick(tabs[0].dataset.resultsPick)})();
