@@ -32,7 +32,19 @@ npx wrangler d1 execute DB --remote --file first-manager.sql
   - **Owed now:** reached from then on and not marked given, or marked owed on a member's record. Select bars and mark them given for a year.
   - **Coming up:** one tournament away, recent bowlers first. Downloads as CSV.
   - **Handed out:** bars recorded as given.
-- **Honors & awards:** Hall of Fame, champion titles, high games and series, and other honors, each linked to a member's record (her Honors & bars tab). A manager can import the Hall of Fame and past champions from the public site once. Names that don't match exactly one member are kept as "not linked", and you link them by editing. Team titles aren't imported. Logging a 200+ game raises her 200-game count.
+- **Honors & awards:** Hall of Fame, champion titles, high games and series, and other honors, each linked to a member's record (her Honors & bars tab). A manager can import the Hall of Fame and past champions from the public site once. Names that don't match exactly one member are kept as "not linked", and you link them by editing. Team titles aren't imported.
+- **200 games:** one row per game (table `game_200s`), shown on each member's **200 games** tab and under Records → 200 games (by year, most 200 games). Her 200-game count is always the number of her games, so it's never typed in. Adding a game with a year also adds that year to her years bowled, shown as a purple year (`bowler_years.source = '200 game'`). A zero on the old lists means "no 200 game", never "bowled".
+- **Needs data:** old entries a person has to settle, listed under Records → Needs data and counted on the Overview:
+  - *Year unknown:* the old "1972–1979" column. Counted in her total; enter the year when it's found.
+  - *Unclear entry:* not a plain score on the old list ("DUP PIN", a year typed in). Not counted until it's read.
+  - *No bowler matched:* nobody, or more than one person, fits the name/GG#. Not counted until linked.
+  - *Check the match:* linked, but the name on the old list differs from her record. Counted; confirm or relink.
+- **Loading the old 200-game lists (one time, manager):**
+  ```bash
+  python3 tools/clean_200_games.py "1979 to 1988.docx" "1989 to 1999.docx" "2000 TO 2013.docx" "200 GAMES Master.xlsx" games200.json
+  ```
+  Then Records → 200 games → choose `games200.json`, check the preview, and import. Loading it again adds nothing. Never commit `games200.json` (member names).
+- **Disclaimer:** historical records are a work in progress, so a notice shows on bowler records, Records, 200 games, Needs data and the annual report, and on the public site's Tournament, Our Story and Hall of Fame pages.
 - **Mailing lists:** filter by living, active, bowled recently, region and club. Export as a CSV, Avery 5160/8160 mailing labels (print at actual size), or a copied email list for BCC. Deceased members are never included.
 - **In memoriam:** deceased members by year of passing (from "Date of passing" on her record, or the old sheet's note).
 - **Annual report:** a printable page per tournament year: turnout and its 12-year trend, regions, top totals, first-timers, new members, members lost, bars earned and given, honors.
@@ -66,8 +78,9 @@ The Join form on the public site sends applications to the portal (**Application
 | Sign-in page | `public/login/` |
 | Portal API, sign-in, roles (Worker) | `src/index.js` |
 | First manager account | `tools/create_manager.py` |
-| Database tables | `migrations/0001_club_records.sql` |
+| Database tables | `migrations/` (200 games: `0006_games_200.sql`) |
 | Old spreadsheet → seed file converter | `tools/clean_spreadsheets.py` |
+| Old 200-game lists → import file | `tools/clean_200_games.py` |
 
 ## Tournament results (public site)
 

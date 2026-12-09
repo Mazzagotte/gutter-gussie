@@ -317,6 +317,18 @@ async function route(request, env, url) {
     if (b && method === 'PUT') return json(await saveHonor(db, ctx, toId(b), await body(request)));
     if (b && method === 'DELETE') return json(await deleteHonor(db, ctx, toId(b)));
   }
+  if (a === 'games200') {
+    if (b === 'import' && method === 'POST') {
+      if (!ctx.can('people')) throw new HttpError(403, 'Only a manager can import the 200-game lists.');
+      if (c === 'finish') return json(await finishImport200(db, ctx, await body(request)));
+      return json(await import200(db, ctx, await body(request), url.searchParams.get('dry') === '1'));
+    }
+    if (b === 'needs' && method === 'GET') return json(await listNeeds(db, url.searchParams));
+    if (!b && method === 'GET') return json(await overview200(db));
+    if (!b && method === 'POST') return json(await add200(db, ctx, await body(request)), 201);
+    if (b && method === 'PUT') return json(await update200(db, ctx, toId(b), await body(request)));
+    if (b && method === 'DELETE') return json(await delete200(db, ctx, toId(b)));
+  }
   if (a === 'lists' && method === 'GET') return json(await mailingList(db, url.searchParams));
   if (a === 'memoriam' && method === 'GET') return json(await memoriam(db));
   if (a === 'report' && method === 'GET') return json(await annualReport(db, intOrNull(url.searchParams.get('year'))));
@@ -569,6 +581,7 @@ async function summary(db) {
     db.prepare('SELECT count(*) AS n FROM unmatched_results'),
     db.prepare('SELECT max(year) AS y FROM bowler_years'),
     db.prepare("SELECT count(*) AS n FROM applications WHERE status = 'new'"),
+    db.prepare("SELECT count(*) AS n FROM game_200s WHERE needs_data <> ''"),
   ]);
   const latest = r[4].results[0].y;
   const bowledLatest = latest
@@ -577,7 +590,7 @@ async function summary(db) {
   return {
     bowlers: r[0].results[0].n, gg_conflicts: r[1].results[0].n, needs_review: r[2].results[0].n,
     unmatched_results: r[3].results[0].n, latest_year: latest, bowled_latest_year: bowledLatest,
-    new_applications: r[5].results[0].n,
+    new_applications: r[5].results[0].n, needs_data: r[6].results[0].n,
   };
 }
 
@@ -661,7 +674,7 @@ async function listBowlers(db, params) {
 async function getBowler(db, id) {
   const [b, y, r, same] = await db.batch([
     db.prepare('SELECT b.*, c.name AS club FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id WHERE b.id = ?').bind(id),
-    db.prepare('SELECT year, uncertain FROM bowler_years WHERE bowler_id = ? ORDER BY year').bind(id),
+    db.prepare('SELECT year, uncertain, source FROM bowler_years WHERE bowler_id = ? ORDER BY year').bind(id),
     db.prepare('SELECT id, year, event1, event2, event3, total, placing, award FROM results WHERE bowler_id = ? ORDER BY year DESC').bind(id),
     db.prepare(
       `SELECT o.id, o.first_name, o.last_name, c.name AS club FROM bowlers o LEFT JOIN clubs c ON c.id = o.club_id
@@ -672,15 +685,17 @@ async function getBowler(db, id) {
   if (!bowler) throw new HttpError(404, 'Bowler not found.');
   const years = y.results.map((x) => x.year);
   const byYear = Object.fromEntries(r.results.map((x) => [x.year, x]));
-  const [hon, st] = await db.batch([
+  const [hon, st, g2] = await db.batch([
     db.prepare('SELECT * FROM honors WHERE bowler_id = ? ORDER BY year IS NULL DESC, year DESC, id DESC').bind(id),
     db.prepare("SELECT key, value FROM settings WHERE key IN ('bar_milestones', 'bars_tracked_from')"),
+    db.prepare('SELECT id, year, year_range, site, score, needs_data, note, source, raw, list_name FROM game_200s WHERE bowler_id = ? ORDER BY year IS NULL, year DESC, score DESC').bind(id),
   ]);
   const cfg = barSettings(st.results);
   return {
     bowler, years: y.results, results: r.results, same_gg: same.results,
     average: computeAverage(bowler, years, byYear),
     honors: hon.results,
+    games200: g2.results, needs_labels: NEEDS_DATA,
     bars: barStatus(years, bowler.legacy_years_bowled, cfg, hon.results.filter((h) => h.kind === 'bar')),
     bar_settings: cfg,
   };
@@ -696,7 +711,7 @@ function cleanBowler(data) {
     else out[k] = String(v ?? '').trim();
   }
   if ('status' in out && !STATUSES.includes(out.status)) throw new HttpError(400, 'Unknown status.');
-  if ('games_200' in out && out.games_200 == null) out.games_200 = 0;
+  delete out.games_200; // kept equal to her 200-game list (recount200), never typed in
   return out;
 }
 
@@ -724,6 +739,7 @@ async function saveBowler(db, id, data, ctx, opts = {}) {
     id = row.id;
   }
   if (Array.isArray(data.years)) {
+    const srcOf = Object.fromEntries((await db.prepare('SELECT year, source FROM bowler_years WHERE bowler_id = ?').bind(id).all()).results.map((r) => [r.year, r.source]));
     stmts.push(db.prepare('DELETE FROM bowler_years WHERE bowler_id = ?').bind(id));
     const seen = new Set();
     for (const y of data.years) {
@@ -731,8 +747,8 @@ async function saveBowler(db, id, data, ctx, opts = {}) {
       const n = Number(year);
       if (!Number.isInteger(n) || n < 1950 || n > 2100 || seen.has(n)) continue;
       seen.add(n);
-      stmts.push(db.prepare('INSERT INTO bowler_years (bowler_id, year, uncertain) VALUES (?, ?, ?)')
-        .bind(id, n, typeof y === 'object' && y.uncertain ? 1 : 0));
+      stmts.push(db.prepare('INSERT INTO bowler_years (bowler_id, year, uncertain, source) VALUES (?, ?, ?, ?)')
+        .bind(id, n, typeof y === 'object' && y.uncertain ? 1 : 0, srcOf[n] || ''));
     }
   }
   if (stmts.length) await db.batch(stmts);
@@ -1204,14 +1220,14 @@ async function mergeBowlers(db, data, ctx) {
   set.review_note = String(k.review_note || '').trim();
   const leg = [k.legacy_years_bowled, r.legacy_years_bowled].filter((x) => x != null);
   set.legacy_years_bowled = leg.length ? Math.max(...leg) : null;
-  set.games_200 = Math.max(k.games_200 || 0, r.games_200 || 0);
   set.original_member = k.original_member || r.original_member ? 1 : 0;
 
   const keys = Object.keys(set);
   await db.batch([
     db.prepare(`UPDATE bowlers SET ${keys.map((x) => `${x} = ?`).join(', ')}, updated_at = datetime('now') WHERE id = ?`)
       .bind(...keys.map((x) => set[x]), keep),
-    db.prepare('INSERT OR IGNORE INTO bowler_years (bowler_id, year, uncertain) SELECT ?, year, uncertain FROM bowler_years WHERE bowler_id = ?').bind(keep, remove),
+    db.prepare('INSERT OR IGNORE INTO bowler_years (bowler_id, year, uncertain, source) SELECT ?, year, uncertain, source FROM bowler_years WHERE bowler_id = ?').bind(keep, remove),
+    db.prepare('UPDATE game_200s SET bowler_id = ? WHERE bowler_id = ?').bind(keep, remove),
     db.prepare('UPDATE OR IGNORE results SET bowler_id = ? WHERE bowler_id = ?').bind(keep, remove),
     db.prepare('UPDATE honors SET bowler_id = ? WHERE bowler_id = ?').bind(keep, remove),
     db.prepare('DELETE FROM results WHERE bowler_id = ?').bind(remove),
@@ -1226,6 +1242,7 @@ async function mergeBowlers(db, data, ctx) {
     return db.prepare('UPDATE unmatched_results SET candidates = ? WHERE id = ?').bind(JSON.stringify([...new Set(c)]), u.id);
   });
   if (fix.length) await db.batch(fix);
+  await recount200(db, [keep]);
   await refreshConflicts(db);
   if (ctx) await log(db, ctx, 'bowler.merge', 'bowler', keep,
     `Merged ${r.first_name} ${r.last_name} #${r.gg_number ?? '?'} (${r.id}) into ${k.first_name} ${k.last_name} #${k.gg_number ?? '?'}`);
@@ -1739,10 +1756,6 @@ async function saveHonor(db, ctx, id, data) {
   const what = [HONOR_KINDS[kind], v.title, v.score != null ? v.score : '', v.year].filter((x) => x !== '' && x != null).join(', ');
   if (bowlerId) await log(db, ctx, before ? 'honor.update' : 'honor.add', 'bowler', bowlerId, `${whoName}: ${before ? (before.bowler_id ? 'updated' : 'linked') : 'added'} honor (${what})`);
   else await log(db, ctx, before ? 'honor.update' : 'honor.add', 'honor', id, `${before ? 'Updated' : 'Added'} honor for ${whoName} (${what})`);
-  // a logged 200 game raises her 200-game count if the count is lower
-  if (kind === 'game' && bowlerId && (v.score ?? 0) >= 200 && !before) {
-    await db.prepare(`UPDATE bowlers SET games_200 = max(games_200, (SELECT count(*) FROM honors WHERE kind = 'game' AND bowler_id = ? AND score >= 200)) WHERE id = ?`).bind(bowlerId, bowlerId).run();
-  }
   return db.prepare('SELECT * FROM honors WHERE id = ?').bind(id).first();
 }
 
@@ -1943,4 +1956,300 @@ async function importPublicHonors(env, ctx) {
   await log(db, ctx, 'honor.import', 'honor', null,
     `Imported ${rows.length} honors from the public site (${hof.length} Hall of Fame, ${rows.length - hof.length} champion titles); ${linked} linked to members, ${rows.length - linked} to link by hand`);
   return { imported: rows.length, linked, unlinked: rows.length - linked, hall_of_fame: hof.length, champions: rows.length - hof.length, teams_skipped: teams };
+}
+
+// ---------- 200 games ----------
+// One row per game in game_200s. bowlers.games_200 is kept equal to her counted rows (see recount200).
+// A score proves she bowled that year, so a settled game adds the year to bowler_years (source '200 game').
+// A zero on the old lists only means "no 200 game", never "bowled", so nothing else adds a year.
+
+const NEEDS_DATA = {
+  year_unknown: 'Year unknown',
+  unclear_entry: 'Unclear entry',
+  no_bowler: 'No bowler matched',
+  check_match: 'Check the match',
+};
+// counted toward her 200 games: linked to her and a real score (an unclear entry isn't counted until it's read)
+const COUNTED_200 = "bowler_id IS NOT NULL AND score IS NOT NULL AND needs_data <> 'unclear_entry'";
+const COUNTED_200_G = "g.bowler_id IS NOT NULL AND g.score IS NOT NULL AND g.needs_data <> 'unclear_entry'";
+
+async function recount200(db, ids) {
+  const list = [...new Set((ids || []).filter((x) => x != null))];
+  for (let i = 0; i < list.length; i += 90) {
+    const part = list.slice(i, i + 90);
+    await db.prepare(`UPDATE bowlers SET games_200 = (SELECT count(*) FROM game_200s g WHERE g.bowler_id = bowlers.id AND ${COUNTED_200_G})
+      WHERE id IN (${part.map(() => '?').join(',')})`).bind(...part).run();
+  }
+}
+
+// add the year she bowled a 200, unless it's already listed; returns true when a year was added
+async function addYearFrom200(db, bowlerId, year) {
+  if (!bowlerId || !year) return false;
+  const r = await db.prepare("INSERT OR IGNORE INTO bowler_years (bowler_id, year, uncertain, source) VALUES (?, ?, 0, '200 game')").bind(bowlerId, year).run();
+  return (r.meta?.changes || 0) > 0;
+}
+
+// --- matching names on the old lists ---
+const normWord = (s) => String(s || '').toUpperCase().replace(/[^A-Z]/g, '');
+function listName(name) {
+  // "CULVER (STADELMAN), SARAH" → lasts [CULVER, STADELMAN], first SARAH
+  const [lastPart, firstPart = ''] = String(name || '').split(',');
+  const lasts = new Set();
+  for (const piece of lastPart.split(/[()]/)) {
+    const w = normWord(piece);
+    if (w) lasts.add(w);
+    for (const sub of piece.split(/[-\s]+/)) if (normWord(sub).length > 1) lasts.add(normWord(sub));
+  }
+  const first = normWord(firstPart.replace(/\(.*?\)|'.*?'|".*?"/g, ' ').trim().split(/\s+/)[0]);
+  return { lasts, first };
+}
+function bowlerSurnames(b) {
+  const out = new Set();
+  for (const piece of [b.last_name, ...String(b.previous_names || '').split(',')]) {
+    const w = normWord(piece);
+    if (w) out.add(w);
+    for (const sub of String(piece || '').split(/[-\s]+/)) if (normWord(sub).length > 1) out.add(normWord(sub));
+  }
+  return out;
+}
+
+async function loadMatcher(db) {
+  const { results } = await db.prepare(
+    'SELECT b.id, b.gg_number, b.first_name, b.last_name, b.previous_names, c.name AS club FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id'
+  ).all();
+  const byGg = new Map(), bySurname = new Map();
+  for (const b of results) {
+    b.surnames = bowlerSurnames(b);
+    b.first = normWord(String(b.first_name || '').split(/\s+/)[0]);
+    b.clubKey = normWord(b.club);
+    if (b.gg_number != null) { if (!byGg.has(b.gg_number)) byGg.set(b.gg_number, []); byGg.get(b.gg_number).push(b); }
+    for (const s of b.surnames) { if (!bySurname.has(s)) bySurname.set(s, []); bySurname.get(s).push(b); }
+  }
+  const nameFits = (b, n) => [...n.lasts].some((l) => b.surnames.has(l));
+  return function match(row) {
+    const n = listName(row.name);
+    const club = normWord(row.club);
+    const byG = row.gg != null ? byGg.get(Number(row.gg)) || [] : [];
+    if (byG.length === 1) return { bowler_id: byG[0].id, reason: nameFits(byG[0], n) ? '' : 'check_match', candidates: [] };
+    if (byG.length > 1) {
+      let fit = byG.filter((b) => nameFits(b, n));
+      if (fit.length > 1) fit = fit.filter((b) => b.first === n.first);
+      if (fit.length === 1) return { bowler_id: fit[0].id, reason: '', candidates: [] };
+      return { bowler_id: null, reason: 'no_bowler', candidates: byG.map((b) => b.id).slice(0, 8) };
+    }
+    // no GG# on the list (or a GG# nobody has): try the name
+    const seen = new Map();
+    for (const l of n.lasts) for (const b of bySurname.get(l) || []) seen.set(b.id, b);
+    const sameLast = [...seen.values()];
+    const sameName = sameLast.filter((b) => n.first && b.first === n.first);
+    if (sameName.length === 1) {
+      const b = sameName[0];
+      const sure = row.gg == null && club && b.clubKey === club;
+      return { bowler_id: b.id, reason: sure ? '' : 'check_match', candidates: [] };
+    }
+    const cands = (sameName.length ? sameName : sameLast.filter((b) => !n.first || b.first.startsWith(n.first.slice(0, 1)))).slice(0, 8);
+    return { bowler_id: null, reason: 'no_bowler', candidates: cands.map((b) => b.id) };
+  };
+}
+
+function cleanImportRow(r) {
+  const int = (v) => (v == null || v === '' ? null : Number.isInteger(Number(v)) ? Number(v) : null);
+  const score = int(r.score);
+  const year = int(r.year);
+  return {
+    key: clip(String(r.key ?? ''), 200),
+    gg: int(r.gg),
+    name: clip(String(r.name ?? ''), 120),
+    club: clip(String(r.club ?? ''), 80),
+    year: year && year >= 1950 && year <= 2100 ? year : null,
+    year_range: clip(String(r.year_range ?? ''), 20),
+    site: clip(String(r.site ?? ''), 80),
+    score: score != null && score >= 1 && score <= 300 ? score : null,
+    raw: clip(String(r.raw ?? ''), 120),
+    note: clip(String(r.note ?? ''), 200),
+    list: clip(String(r.list ?? ''), 120),
+    reason: ['year_unknown', 'unclear_entry'].includes(r.reason) ? r.reason : '',
+  };
+}
+
+// the most pressing reason wins when a row has more than one
+function pickReason(fileReason, matchReason, row) {
+  if (matchReason === 'no_bowler') return 'no_bowler';
+  if (fileReason === 'unclear_entry' || row.score == null) return 'unclear_entry';
+  if (fileReason === 'year_unknown' || row.year == null) return 'year_unknown';
+  return matchReason || '';
+}
+
+// Preview (dry) or import one chunk of rows made by tools/clean_200_games.py. Loading the same file twice adds nothing.
+async function import200(db, ctx, data, dry) {
+  const rows = (Array.isArray(data.rows) ? data.rows : []).map(cleanImportRow).filter((r) => r.key && r.name);
+  if (!rows.length) throw new HttpError(400, 'No rows in that file.');
+  if (!dry && rows.length > 600) throw new HttpError(400, 'Send at most 600 rows at a time.');
+  const match = await loadMatcher(db);
+  const existing = new Set((await db.prepare('SELECT import_key FROM game_200s WHERE import_key IS NOT NULL').all()).results.map((r) => r.import_key));
+  const out = rows.map((r) => {
+    const m = match(r);
+    return { ...r, bowler_id: m.bowler_id, needs: pickReason(r.reason, m.reason, r), candidates: m.candidates, already: existing.has(r.key) };
+  });
+  const fresh = out.filter((r) => !r.already);
+  if (dry) {
+    const yearRows = (await db.prepare('SELECT bowler_id, year FROM bowler_years').all()).results;
+    const have = new Set(yearRows.map((y) => `${y.bowler_id}|${y.year}`));
+    const newYears = new Set();
+    for (const r of fresh) {
+      if (r.bowler_id && r.year && r.score != null && !r.needs && !have.has(`${r.bowler_id}|${r.year}`)) newYears.add(`${r.bowler_id}|${r.year}`);
+    }
+    const by = (k) => fresh.filter((r) => r.needs === k).length;
+    const sample = (k) => fresh.filter((r) => r.needs === k).slice(0, 12).map((r) => ({ name: r.name, gg: r.gg, year: r.year || r.year_range, raw: r.raw }));
+    return {
+      rows: out.length, already: out.length - fresh.length, games: fresh.filter((r) => r.score != null).length,
+      bowlers: new Set(fresh.filter((r) => r.bowler_id).map((r) => r.bowler_id)).size,
+      settled: by(''), needs: Object.fromEntries(Object.keys(NEEDS_DATA).map((k) => [k, by(k)])),
+      new_years: newYears.size, samples: Object.fromEntries(Object.keys(NEEDS_DATA).map((k) => [k, sample(k)])),
+    };
+  }
+  const cols = ['bowler_id', 'year', 'year_range', 'site', 'score', 'needs_data', 'note', 'source', 'import_key', 'list_name', 'list_gg', 'list_club', 'raw', 'candidates', 'created_by'];
+  const per = Math.floor(99 / cols.length);
+  const stmts = [];
+  for (let i = 0; i < fresh.length; i += per) {
+    const part = fresh.slice(i, i + per);
+    stmts.push(db.prepare(`INSERT OR IGNORE INTO game_200s (${cols.join(', ')}) VALUES ${part.map(() => `(${cols.map(() => '?').join(', ')})`).join(', ')}`)
+      .bind(...part.flatMap((r) => [r.bowler_id, r.year, r.year ? '' : r.year_range, r.site, r.score, r.needs, r.note, r.list, r.key, r.name, r.gg, r.club, r.raw, JSON.stringify(r.candidates), ctx.name])));
+  }
+  if (stmts.length) await db.batch(stmts);
+  return { imported: fresh.length, skipped: out.length - fresh.length };
+}
+
+// After the last chunk: add the years a settled 200 proves, recount everyone, and log it once.
+async function finishImport200(db, ctx, data) {
+  const before = (await db.prepare("SELECT count(*) AS n FROM bowler_years WHERE source = '200 game'").first()).n;
+  await db.prepare(`INSERT OR IGNORE INTO bowler_years (bowler_id, year, uncertain, source)
+    SELECT DISTINCT bowler_id, year, 0, '200 game' FROM game_200s
+    WHERE bowler_id IS NOT NULL AND year IS NOT NULL AND score IS NOT NULL AND needs_data = '' AND import_key IS NOT NULL`).run();
+  const after = (await db.prepare("SELECT count(*) AS n FROM bowler_years WHERE source = '200 game'").first()).n;
+  await db.prepare(`UPDATE bowlers SET games_200 = (SELECT count(*) FROM game_200s g WHERE g.bowler_id = bowlers.id AND ${COUNTED_200_G})
+    WHERE games_200 <> 0 OR id IN (SELECT bowler_id FROM game_200s WHERE bowler_id IS NOT NULL)`).run();
+  const t = await db.prepare(`SELECT count(*) AS rows, sum(${COUNTED_200}) AS counted, sum(needs_data <> '') AS needs FROM game_200s WHERE import_key IS NOT NULL`).first();
+  await log(db, ctx, 'games200.import', '', null,
+    `Imported the old 200-game lists${data.file ? ` (${clip(String(data.file), 80)})` : ''}: ${t.counted} games counted, ${after - before} years bowled added, ${t.needs} entries need data`);
+  return { years_added: after - before, counted: t.counted, needs: t.needs };
+}
+
+async function overview200(db) {
+  const [tot, years, needs, top, imp] = await db.batch([
+    db.prepare(`SELECT count(*) AS rows, sum(${COUNTED_200}) AS counted, count(DISTINCT CASE WHEN ${COUNTED_200} THEN bowler_id END) AS bowlers,
+      max(score) AS high, sum(score = 300) AS perfect FROM game_200s`),
+    db.prepare(`SELECT year, max(site) AS site, count(*) AS games FROM game_200s WHERE ${COUNTED_200} AND year IS NOT NULL GROUP BY year ORDER BY year DESC`),
+    db.prepare("SELECT needs_data AS reason, count(*) AS n FROM game_200s WHERE needs_data <> '' GROUP BY needs_data"),
+    db.prepare(`SELECT b.id, b.first_name, b.last_name, b.gg_number, c.name AS club, b.games_200 FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id
+      WHERE b.games_200 > 0 ORDER BY b.games_200 DESC, b.last_name LIMIT 25`),
+    db.prepare("SELECT at, user_name, summary FROM activity WHERE action = 'games200.import' ORDER BY id DESC LIMIT 1"),
+  ]);
+  const unknown = (await db.prepare(`SELECT count(*) AS n FROM game_200s WHERE ${COUNTED_200} AND year IS NULL`).first()).n;
+  return { totals: tot.results[0], by_year: years.results, year_unknown_counted: unknown, needs: needs.results, top: top.results, last_import: imp.results[0] || null, reasons: NEEDS_DATA };
+}
+
+async function listNeeds(db, params) {
+  const reason = params.get('reason');
+  const where = ["g.needs_data <> ''"], binds = [];
+  if (reason && NEEDS_DATA[reason]) { where.push('g.needs_data = ?'); binds.push(reason); }
+  const q = clip(params.get('q'), 80).toLowerCase().replace(/[%_]/g, '');
+  if (q) { where.push("(lower(g.list_name) LIKE ? OR lower(b.first_name || ' ' || b.last_name) LIKE ? OR CAST(g.list_gg AS TEXT) = ?)"); binds.push(`%${q}%`, `%${q}%`, q); }
+  const offset = Math.max(0, intOrNull(params.get('offset')) || 0);
+  const [list, counts, total] = await db.batch([
+    db.prepare(`SELECT g.*, b.first_name, b.last_name, b.gg_number, c.name AS club FROM game_200s g
+      LEFT JOIN bowlers b ON b.id = g.bowler_id LEFT JOIN clubs c ON c.id = b.club_id
+      WHERE ${where.join(' AND ')} ORDER BY g.list_name COLLATE NOCASE, g.year, g.id LIMIT 100 OFFSET ?`).bind(...binds, offset),
+    db.prepare("SELECT needs_data AS reason, count(*) AS n FROM game_200s WHERE needs_data <> '' GROUP BY needs_data"),
+    db.prepare(`SELECT count(*) AS n FROM game_200s g LEFT JOIN bowlers b ON b.id = g.bowler_id WHERE ${where.join(' AND ')}`).bind(...binds),
+  ]);
+  // details for the "might be her" buttons
+  const ids = [...new Set(list.results.flatMap((r) => JSON.parse(r.candidates || '[]')))];
+  const cands = {};
+  for (let i = 0; i < ids.length; i += 90) {
+    const part = ids.slice(i, i + 90);
+    const { results } = await db.prepare(`SELECT b.id, b.first_name, b.last_name, b.previous_names, b.gg_number, b.status, c.name AS club,
+        (SELECT group_concat(year) FROM (SELECT year FROM bowler_years y WHERE y.bowler_id = b.id ORDER BY year)) AS years
+      FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id WHERE b.id IN (${part.map(() => '?').join(',')})`).bind(...part).all();
+    for (const r of results) cands[r.id] = r;
+  }
+  return { rows: list.results, candidates: cands, counts: counts.results, total: total.results[0].n, offset, reasons: NEEDS_DATA };
+}
+
+function clean200(data, before = {}) {
+  const has = (k) => Object.prototype.hasOwnProperty.call(data, k);
+  const v = {
+    bowler_id: has('bowler_id') ? (data.bowler_id ? toId(data.bowler_id) : null) : before.bowler_id ?? null,
+    year: has('year') ? intOrNull(data.year) : before.year ?? null,
+    score: has('score') ? intOrNull(data.score) : before.score ?? null,
+    site: has('site') ? clip(String(data.site ?? ''), 80) : before.site || '',
+    note: has('note') ? clip(String(data.note ?? ''), 200) : before.note || '',
+  };
+  if (v.year != null && (v.year < 1950 || v.year > 2100)) throw new HttpError(400, 'Enter a 4-digit year.');
+  if (v.score != null && (v.score < 200 || v.score > 300)) throw new HttpError(400, 'A 200 game is 200–300.');
+  return v;
+}
+
+const describe200 = (g) => `${g.score ?? '?'}${g.year ? ` in ${g.year}` : g.year_range ? ` (${g.year_range})` : ''}${g.site ? ` at ${g.site}` : ''}`;
+async function bowlerLabel(db, id) {
+  if (!id) return '';
+  const b = await db.prepare('SELECT first_name, last_name, gg_number FROM bowlers WHERE id = ?').bind(id).first();
+  if (!b) throw new HttpError(400, 'That bowler isn’t in the records.');
+  return `${b.first_name} ${b.last_name}`.trim();
+}
+
+async function add200(db, ctx, data) {
+  const v = clean200(data);
+  if (!v.bowler_id) throw new HttpError(400, 'Pick the bowler.');
+  if (v.score == null) throw new HttpError(400, 'Enter the score (200–300).');
+  const who = await bowlerLabel(db, v.bowler_id);
+  const row = await db.prepare(`INSERT INTO game_200s (bowler_id, year, site, score, needs_data, note, source, created_by)
+    VALUES (?, ?, ?, ?, ?, ?, 'Portal', ?) RETURNING *`).bind(v.bowler_id, v.year, v.site, v.score, v.year ? '' : 'year_unknown', v.note, ctx.name).first();
+  const yearAdded = v.year ? await addYearFrom200(db, v.bowler_id, v.year) : false;
+  await recount200(db, [v.bowler_id]);
+  await log(db, ctx, 'games200.add', 'bowler', v.bowler_id, `${who}: added a 200 game (${describe200(row)})${yearAdded ? `; years bowled +${v.year}` : ''}`);
+  return row;
+}
+
+async function update200(db, ctx, id, data) {
+  const before = await db.prepare('SELECT * FROM game_200s WHERE id = ?').bind(id).first();
+  if (!before) throw new HttpError(404, 'That 200 game isn’t on record any more.');
+  const v = clean200(data, before);
+  let needs = before.needs_data;
+  if (data.settled) {
+    if (!v.bowler_id) throw new HttpError(400, 'Pick the bowler before marking it settled.');
+    if (v.score == null) throw new HttpError(400, 'Enter the score before marking it settled.');
+    if (!v.year) throw new HttpError(400, 'Enter the year before marking it settled.');
+    needs = '';
+  } else if (!v.bowler_id) needs = 'no_bowler';
+  else if (needs === 'no_bowler') needs = 'check_match';
+  await db.prepare('UPDATE game_200s SET bowler_id = ?, year = ?, score = ?, site = ?, note = ?, needs_data = ? WHERE id = ?')
+    .bind(v.bowler_id, v.year, v.score, v.site, v.note, needs, id).run();
+  const yearAdded = !needs ? await addYearFrom200(db, v.bowler_id, v.year) : false;
+  await recount200(db, [before.bowler_id, v.bowler_id]);
+  const after = { ...before, ...v, needs_data: needs };
+  const who = await bowlerLabel(db, v.bowler_id) || before.list_name;
+  const parts = [];
+  if (before.bowler_id !== v.bowler_id) parts.push(v.bowler_id ? `linked to ${who}` : 'unlinked');
+  if (String(before.year ?? '') !== String(v.year ?? '')) parts.push(`year ${before.year || before.year_range || '(blank)'} → ${v.year || '(blank)'}`);
+  if (String(before.score ?? '') !== String(v.score ?? '')) parts.push(`score ${before.score ?? '(blank)'} → ${v.score ?? '(blank)'}`);
+  if (before.site !== v.site) parts.push('site');
+  if (before.note !== v.note) parts.push('note');
+  if (before.needs_data && !needs) parts.push(`settled (was “${NEEDS_DATA[before.needs_data]}”)`);
+  if (yearAdded) parts.push(`years bowled +${v.year}`);
+  const summary = `${who}: 200 game ${describe200(after)}: ${parts.join('; ') || 'saved'}`;
+  for (const bid of new Set([before.bowler_id, v.bowler_id].filter(Boolean))) await log(db, ctx, 'games200.update', 'bowler', bid, summary);
+  if (!before.bowler_id && !v.bowler_id) await log(db, ctx, 'games200.update', 'game200', id, summary);
+  return db.prepare('SELECT * FROM game_200s WHERE id = ?').bind(id).first();
+}
+
+async function delete200(db, ctx, id) {
+  const g = await db.prepare('SELECT * FROM game_200s WHERE id = ?').bind(id).first();
+  if (!g) throw new HttpError(404, 'Already removed.');
+  await db.prepare('DELETE FROM game_200s WHERE id = ?').bind(id).run();
+  await recount200(db, [g.bowler_id]);
+  const who = (await bowlerLabel(db, g.bowler_id).catch(() => '')) || g.list_name;
+  await log(db, ctx, 'games200.remove', g.bowler_id ? 'bowler' : 'game200', g.bowler_id || id,
+    `${who}: removed a 200 game (${describe200(g)}${g.raw && String(g.raw) !== String(g.score) ? `, written “${g.raw}”` : ''})`);
+  return { ok: true };
 }

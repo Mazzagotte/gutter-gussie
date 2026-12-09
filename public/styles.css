@@ -163,3 +163,8 @@ input,select,textarea,button{font-family:var(--font-body)}
 .results-year-head{font:600 15px var(--font-body);letter-spacing:.08em;text-transform:uppercase;color:var(--color-muted);margin:0;padding:14px 0;border-bottom:1px solid var(--color-border)}
 .results-list[hidden]{display:none}
 .result-row:hover strong{color:var(--color-purple)}
+/* Records disclaimer: historical data is a work in progress */
+.records-note{padding:26px 0}
+.records-note p{max-width:860px;margin:0 auto;border:1px dashed var(--color-border);border-radius:var(--radius-small, 10px);background:var(--color-cream, #fff9ed);padding:16px 20px;font:600 18px/1.55 var(--font-body);color:var(--color-muted);text-align:center}
+.records-note strong{color:var(--color-ink, inherit)}
+.records-note a{color:var(--color-purple);text-underline-offset:3px}
