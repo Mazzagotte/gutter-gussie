@@ -60,6 +60,7 @@ The Join form on the public site sends applications to the portal (**Application
 | Page markup (all six public pages) | `public/index.html` |
 | Styles | `public/styles.css` |
 | Menu, page switching, form preview, Hall of Fame search | `public/site.js` |
+| Tournament results PDFs (one folder per year) | `public/documents/results/` |
 | Past champions, titles by association, host sites | `public/champions.js`, `public/champions-data.js` |
 | Director Portal page | `public/manage/` |
 | Sign-in page | `public/login/` |
@@ -67,6 +68,14 @@ The Join form on the public site sends applications to the portal (**Application
 | First manager account | `tools/create_manager.py` |
 | Database tables | `migrations/0001_club_records.sql` |
 | Old spreadsheet → seed file converter | `tools/clean_spreadsheets.py` |
+
+## Tournament results (public site)
+
+The Tournament page's **Results** tab lists every year's PDFs from `public/documents/results/<year>/`. The site links to no outside files.
+
+To add a year:
+1. Put its PDFs in `public/documents/results/<year>/`, named `<year>-team.pdf`, `<year>-doubles.pdf`, `<year>-singles.pdf`, `<year>-all-events-handicap.pdf`, `<year>-all-events-scratch.pdf`, and `<year>-prize-list.pdf` if there is one.
+2. In `public/index.html` (`#tourney-results`), add a year button at the front of `.results-years` and a matching `.results-list` block. The first button is the one shown first.
 
 ## Club records
 
