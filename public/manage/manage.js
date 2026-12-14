@@ -265,7 +265,7 @@
     ];
     const F = o.to_fix;
     const fixes = [
-      [F.gg_conflicts, 'Gussie numbers shared by two people', '#/cleanup/conflict', 'red'],
+      [F.gg_conflicts, 'Bowlers sharing a GG# with someone else', '#/cleanup/conflict', 'red'],
       [F.needs_review, 'Records to check', '#/cleanup/review', 'red'],
       [F.unmatched_results, 'Tournament scores without a bowler', '#/cleanup/unmatched', 'red'],
       [F.needs_data, '200-game entries that need data', '#/needs', 'gold'],
