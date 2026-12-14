@@ -112,12 +112,23 @@
     return `<span class="tag ${cls}">${esc(STATUS_LABEL[s] || s)}</span>`;
   }
 
+  // Sidebar: a page with its own menu item (data-view, e.g. the Records tools) lights that item;
+  // any other page lights its section (data-nav), e.g. a bowler's record lights Bowlers.
+  let currentView = '';
   function setNav(name) {
-    $$('[data-nav]', document).forEach((a) => a.classList.toggle('on', a.dataset.nav === name));
-    // Phones: the menu scrolls sideways, so bring the current page's link into view.
-    const nav = document.querySelector('.top nav'), on = nav && nav.querySelector('a.on');
-    if (on && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = on.offsetLeft - nav.offsetLeft - (nav.clientWidth - on.offsetWidth) / 2;
+    const links = $$('#sidenav a', document);
+    const own = links.filter((a) => a.hasAttribute('data-view') && a.dataset.view === currentView);
+    links.forEach((a) => {
+      const on = own.length ? own.includes(a) : a.dataset.nav === name;
+      a.classList.toggle('on', on);
+      if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+    });
   }
+  // Tablets and phones: the menu folds into the Menu button and closes again after a page is picked.
+  const navToggle = document.getElementById('navtoggle'), sideNav = document.getElementById('sidenav');
+  const setMenu = (open) => { sideNav.classList.toggle('open', open); navToggle.setAttribute('aria-expanded', String(open)); };
+  navToggle.addEventListener('click', () => setMenu(!sideNav.classList.contains('open')));
+  sideNav.addEventListener('click', (e) => { if (e.target.closest('a')) setMenu(false); });
 
   const ordinal = (n) => n + (['th', 'st', 'nd', 'rd'][(n % 100 - 20) % 10] || ['th', 'st', 'nd', 'rd'][n % 100] || 'th');
 
@@ -177,6 +188,7 @@
     const path = hash.split('?')[0];
     const [view, arg] = path.split('/');
     const query = new URLSearchParams(hash.includes('?') ? hash.slice(hash.indexOf('?') + 1) : '');
+    currentView = view || '';
     try {
       if (!ME) await loadMe();
       if (ME.user.must_change_password && view !== 'account') { location.replace('#/account?first=1'); return; }
@@ -226,19 +238,19 @@
     app.innerHTML = `
       <div class="pagehead"><div class="title"><h1>Overview</h1></div></div>
       <div class="cards">
-        <a class="stat" href="#/bowlers"><b>${fmtNum(s.bowlers)}</b>Bowlers on record</a>
-        <a class="stat ${s.new_applications ? 'warn' : ''}" href="#/applications"><b>${fmtNum(s.new_applications)}</b>New membership application${s.new_applications === 1 ? '' : 's'}</a>
-        ${s.latest_year ? `<a class="stat" href="#/tournament/${s.latest_year}"><b>${fmtNum(s.bowled_latest_year)}</b>Bowled in ${s.latest_year}</a>` : ''}
-        <a class="stat ${s.gg_conflicts ? 'warn' : ''}" href="#/cleanup/conflict"><b>${fmtNum(s.gg_conflicts)}</b>Share a GG# with someone else</a>
-        <a class="stat ${s.needs_review ? 'warn' : ''}" href="#/cleanup/review"><b>${fmtNum(s.needs_review)}</b>Records to check</a>
-        <a class="stat ${s.unmatched_results ? 'warn' : ''}" href="#/cleanup/unmatched"><b>${fmtNum(s.unmatched_results)}</b>Tournament scores without a bowler</a>
-        <a class="stat ${s.needs_data ? 'warn' : ''}" href="#/needs"><b>${fmtNum(s.needs_data)}</b>Records that need data</a>
+        <a class="stat" href="#/bowlers"><span>Bowlers on record</span><b>${fmtNum(s.bowlers)}</b></a>
+        <a class="stat ${s.new_applications ? 'warn' : 'idle'}" href="#/applications"><span>New applications</span><b>${fmtNum(s.new_applications)}</b></a>
+        ${s.latest_year ? `<a class="stat" href="#/tournament/${s.latest_year}"><span>Bowled in ${s.latest_year}</span><b>${fmtNum(s.bowled_latest_year)}</b></a>` : ''}
+        <a class="stat ${s.gg_conflicts ? 'warn' : 'idle'}" href="#/cleanup/conflict"><span>Shared GG#s</span><b>${fmtNum(s.gg_conflicts)}</b></a>
+        <a class="stat ${s.needs_review ? 'warn' : 'idle'}" href="#/cleanup/review"><span>Records to check</span><b>${fmtNum(s.needs_review)}</b></a>
+        <a class="stat ${s.unmatched_results ? 'warn' : 'idle'}" href="#/cleanup/unmatched"><span>Scores without a bowler</span><b>${fmtNum(s.unmatched_results)}</b></a>
+        <a class="stat ${s.needs_data ? 'gold' : 'idle'}" href="#/needs"><span>Records that need data</span><b>${fmtNum(s.needs_data)}</b></a>
       </div>
       <div class="card">
-        <h2 style="margin-bottom:8px">Find a bowler</h2>
-        <form id="quick" class="row">
-          <input name="q" placeholder="Name, GG# or USBC #" style="max-width:420px" autofocus aria-label="Find a bowler">
-          <button>Search</button>
+        <form id="quick" class="find">
+          <div class="field"><label for="quick-q">Find a bowler</label>
+            <input id="quick-q" name="q" type="search" placeholder="Name, previous name, GG# or USBC #" autofocus></div>
+          <button class="ghost">Search</button>
           <a class="btn ghost need-edit" href="#/bowler/new">Add a bowler</a>
         </form>
       </div>`;
@@ -892,10 +904,10 @@
         <div class="row need-edit">
           ${a.status === 'new' ? '<button type="button" class="danger small" id="decline">Decline</button>' : ''}
           ${a.status === 'declined' ? '<button type="button" class="ghost small" id="reopen">Move back to New</button>' : ''}
-          ${can('people') ? '<button type="button" class="ghost small" id="delapp" title="Remove the application and its proof files">Delete</button>' : ''}
+          ${can('people') ? '<button type="button" class="danger small" id="delapp" title="Remove the application and its proof files">Delete</button>' : ''}
         </div>
       </div>
-      ${a.status === 'approved' && d.bowler ? `<div class="note" style="border-color:var(--green);background:var(--green-pale);color:var(--green)">Approved by ${esc(a.decided_by)}${a.decided_at ? ` on ${esc(fmtDay(Date.parse(a.decided_at)))}` : ''}. Bowler record: <a href="#/bowler/${d.bowler.id}"><b>${esc(fullName(d.bowler))}</b>${d.bowler.gg_number ? ` #${esc(d.bowler.gg_number)}` : ''}</a></div>` : ''}
+      ${a.status === 'approved' && d.bowler ? `<div class="note green">Approved by ${esc(a.decided_by)}${a.decided_at ? ` on ${esc(fmtDay(Date.parse(a.decided_at)))}` : ''}. Bowler record: <a href="#/bowler/${d.bowler.id}"><b>${esc(fullName(d.bowler))}</b>${d.bowler.gg_number ? ` #${esc(d.bowler.gg_number)}` : ''}</a></div>` : ''}
       ${a.status === 'declined' ? `<div class="note red">Declined by ${esc(a.decided_by)}${a.decided_at ? ` on ${esc(fmtDay(Date.parse(a.decided_at)))}` : ''}.</div>` : ''}
       <div class="facts">
         <div class="big"><span>Qualifying score</span><b>${a.score}</b> <span class="tag">${esc(a.score_type)}</span></div>
@@ -941,7 +953,7 @@
               <div class="field"><label for="n-qual">Qualified</label><input id="n-qual" value="${esc(a.score_date)}" placeholder="YYYY-MM-DD"></div>
             </div>
             <p class="small muted">The record gets their address, phone, email and qualifying score from the application. #${d.next_gg} is the next unused GG#.</p>
-            <button type="button" id="approve">Approve</button>
+            <button type="button" id="approve" class="approve">Approve application</button>
           </div>` : ''}
         </div>
       </div>
