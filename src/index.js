@@ -307,6 +307,7 @@ async function route(request, env, url) {
   }
 
   if (a === 'summary' && method === 'GET') return json(await summary(db));
+  if (a === 'overview' && method === 'GET') return json(await overview(db));
   if (a === 'clubs' && !b && method === 'GET') return json(await clubs(db));
   if (a === 'clubs' && b && method === 'PUT') return json(await updateClub(db, ctx, toId(b), await body(request)));
   if (a === 'settings' && method === 'GET') return json(barSettings((await db.prepare('SELECT key, value FROM settings').all()).results));
@@ -602,6 +603,91 @@ async function summary(db) {
   };
 }
 
+// The 5th most recent tournament year with bowlers recorded (up to this year). "Active" = bowled in it or since,
+// the same rule as the public site's "Active members". Needs one bound value: this year.
+const FIFTH_RECENT_YEAR = 'SELECT min(year) FROM (SELECT DISTINCT year FROM bowler_years WHERE year <= ? ORDER BY year DESC LIMIT 5)';
+const denverYear = () => Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Denver', year: 'numeric' }).format(new Date()));
+
+// Director Portal Overview: what's in the database, how complete it is, every tournament year, recent changes.
+// A handful of grouped queries, each scanning a table once, so a visit stays light on D1 reads.
+async function overview(db) {
+  const thisYear = denverYear();
+  const r = await db.batch([
+    db.prepare(
+      `SELECT count(*) AS total, sum(gg_conflict = 1) AS conflicts, sum(review_note <> '') AS review,
+              sum(status <> 'deceased') AS living, sum(status <> 'deceased' AND address <> '' AND city <> '') AS with_address,
+              sum(status <> 'deceased' AND email <> '') AS with_email
+       FROM bowlers`
+    ),
+    db.prepare(`SELECT coalesce(c.region, '') AS region, count(*) AS n FROM bowlers b LEFT JOIN clubs c ON c.id = b.club_id GROUP BY 1`),
+    // one row per "years bowled" count: how many bowlers have it, how many of them are active, and of those how many have a USBC average
+    db.prepare(
+      `WITH yc AS (SELECT bowler_id, count(*) AS n, sum(year BETWEEN (${FIFTH_RECENT_YEAR}) AND ?) AS recent
+                   FROM bowler_years GROUP BY bowler_id)
+       SELECT yc.n, count(*) AS bowlers, sum(yc.recent > 0) AS active, sum(yc.recent > 0 AND b.usbc_average IS NOT NULL) AS active_usbc
+       FROM yc JOIN bowlers b ON b.id = yc.bowler_id GROUP BY yc.n`
+    ).bind(thisYear, thisYear),
+    db.prepare('SELECT year, count(*) AS n FROM bowler_years GROUP BY year'),
+    db.prepare('SELECT year, location, label, to_confirm, cancelled FROM tournaments'),
+    db.prepare(
+      `SELECT sum(score IS NOT NULL AND needs_data <> 'unclear_entry') AS games,
+              sum(score IS NOT NULL AND needs_data <> 'unclear_entry' AND year IS NOT NULL) AS with_year,
+              sum(needs_data <> '') AS needs
+       FROM game_200s`
+    ),
+    db.prepare("SELECT kind, count(*) AS n FROM honors WHERE kind <> 'bar' GROUP BY kind"),
+    db.prepare("SELECT count(*) AS total, sum(region <> '') AS with_region FROM clubs"),
+    db.prepare('SELECT count(*) AS n FROM unmatched_results'),
+    db.prepare("SELECT value FROM settings WHERE key = 'bar_milestones'"),
+    db.prepare('SELECT id, at, user_name, action, target_type, target_id, summary FROM activity ORDER BY id DESC LIMIT 8'),
+  ]);
+  const b = r[0].results[0];
+  const dist = r[2].results;
+  const milestones = String(r[9].results[0]?.value || '5,10,15,20,25,30,35,40,45,50').split(',').map(Number).filter((n) => n > 0);
+  const sum = (rows, f) => rows.reduce((t, x) => t + (f(x) || 0), 0);
+
+  const bowledBy = Object.fromEntries(r[3].results.map((x) => [x.year, x.n]));
+  const tByYear = Object.fromEntries(r[4].results.map((t) => [t.year, t]));
+  const allYears = [...new Set([...Object.keys(bowledBy), ...Object.keys(tByYear)].map(Number))];
+  const first = Math.min(...allYears.filter((y) => y >= 1950), thisYear);
+  const last = Math.max(...allYears, thisYear);
+  const years = [];
+  for (let y = first; y <= last; y++) {
+    const t = tByYear[y] || {};
+    years.push({ year: y, location: t.location || '', label: t.label || '', to_confirm: !!t.to_confirm, cancelled: !!t.cancelled, bowlers: bowledBy[y] || 0 });
+  }
+  const held = years.filter((y) => !y.cancelled && y.year <= thisYear);
+  const latest = years.filter((y) => y.bowlers && y.year <= thisYear).pop() || null;
+
+  return {
+    members: {
+      total: b.total, living: b.living || 0, active: sum(dist, (x) => x.active),
+      regions: r[1].results.map((x) => ({ region: x.region, n: x.n })),
+    },
+    tournaments: {
+      on_record: years.filter((y) => !y.cancelled && (y.bowlers || y.location)).length,
+      first: years.find((y) => y.bowlers || y.location)?.year || null,
+      latest: latest && { year: latest.year, bowlers: latest.bowlers, location: latest.location },
+    },
+    games_200: r[5].results[0].games || 0,
+    honors: Object.fromEntries(r[6].results.map((x) => [x.kind, x.n])),
+    bars_earned: milestones.reduce((t, m) => t + sum(dist.filter((x) => x.n >= m), (x) => x.bowlers), 0),
+    milestones,
+    complete: {
+      games_with_year: { have: r[5].results[0].with_year || 0, of: r[5].results[0].games || 0 },
+      usbc_average: { have: sum(dist.filter((x) => x.n < 3), (x) => x.active_usbc), of: sum(dist.filter((x) => x.n < 3), (x) => x.active) },
+      address: { have: b.with_address || 0, of: b.living || 0 },
+      email: { have: b.with_email || 0, of: b.living || 0 },
+      clubs_region: { have: r[7].results[0].with_region || 0, of: r[7].results[0].total || 0 },
+      host_confirmed: { have: held.filter((y) => y.location && !y.to_confirm).length, of: held.length },
+    },
+    to_fix: { gg_conflicts: b.conflicts || 0, needs_review: b.review || 0, unmatched_results: r[8].results[0].n, needs_data: r[5].results[0].needs || 0 },
+    years,
+    this_year: thisYear,
+    recent: r[10].results,
+  };
+}
+
 async function clubs(db) {
   const since = new Date().getFullYear() - 5;
   const { results } = await db.prepare(
@@ -660,6 +746,14 @@ async function listBowlers(db, params) {
   const flag = params.get('flag');
   if (flag === 'conflict') where.push('b.gg_conflict = 1');
   if (flag === 'review') where.push("b.review_note <> ''");
+  // Gaps the Overview's "How complete the records are" links to.
+  if (flag === 'no_usbc') { // active (bowled in the last 5 tournaments), fewer than 3 years bowled, no USBC average
+    where.push(`b.usbc_average IS NULL AND (SELECT count(*) FROM bowler_years y WHERE y.bowler_id = b.id) < 3
+      AND EXISTS (SELECT 1 FROM bowler_years y WHERE y.bowler_id = b.id AND y.year BETWEEN (${FIFTH_RECENT_YEAR}) AND ?)`);
+    binds.push(denverYear(), denverYear());
+  }
+  if (flag === 'no_address') where.push("b.status <> 'deceased' AND (b.address = '' OR b.city = '')");
+  if (flag === 'no_email') where.push("b.status <> 'deceased' AND b.email = ''");
   const bowledIn = intOrNull(params.get('year'));
   if (bowledIn) { where.push('b.id IN (SELECT bowler_id FROM bowler_years WHERE year = ?)'); binds.push(bowledIn); }
 

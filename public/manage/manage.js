@@ -230,30 +230,120 @@
   }
   window.addEventListener('hashchange', render);
 
-  // ---------- overview ----------
+  // ---------- overview: the front page of the club's record book ----------
   async function home() {
     setNav('home');
-    const s = await api('summary');
-    if (!s.bowlers) return renderSeed();
+    const o = await api('overview');
+    if (!o.members.total) return renderSeed();
+    const pct = (c) => (c.of ? Math.round((c.have / c.of) * 100) : 100);
+    const regionLine = ['Eastern', 'Central', 'Western'].map((r) => {
+      const x = o.members.regions.find((g) => g.region === r);
+      return `${r} ${fmtNum(x ? x.n : 0)}`;
+    }).join(' · ');
+    const honors = o.honors || {};
+    const honorTotal = Object.values(honors).reduce((t, n) => t + n, 0);
+    const L = o.tournaments.latest;
+
+    // 2. what's in the database
+    const tiles = [
+      ['#/bowlers', 'Members', fmtNum(o.members.total), `${fmtNum(o.members.active)} active · ${regionLine}`],
+      ['#/tournaments', 'Tournaments', fmtNum(o.tournaments.on_record), `${o.tournaments.first || ''}–${L ? L.year : ''}${L ? ` · ${fmtNum(L.bowlers)} bowled in ${L.year}` : ''}`],
+      ['#/games200', '200 games', fmtNum(o.games_200), 'Every 200 game on record'],
+      ['#/honors', 'Honors & awards', fmtNum(honorTotal), `${fmtNum(honors.hall_of_fame || 0)} Hall of Fame · ${fmtNum(honors.champion || 0)} champion title${honors.champion === 1 ? '' : 's'}`],
+      ['#/bars', 'Year bars earned', fmtNum(o.bars_earned), `At ${o.milestones.slice(0, 3).join(', ')}… years bowled`],
+    ];
+
+    // 3. how complete the records are; each bar links to the records still missing it
+    const C = o.complete;
+    const rows = [
+      ['200 games with a known year', C.games_with_year, '#/needs?reason=year_unknown'],
+      ['Active bowlers with a USBC average', C.usbc_average, '#/bowlers?flag=no_usbc', 'Needed by anyone with fewer than 3 years bowled'],
+      ['Living members with a mailing address', C.address, '#/bowlers?flag=no_address'],
+      ['Living members with an email', C.email, '#/bowlers?flag=no_email'],
+      ['Clubs with a region', C.clubs_region, '#/clubs'],
+      ['Tournament years with a confirmed host', C.host_confirmed, '#/tournaments'],
+    ];
+    const F = o.to_fix;
+    const fixes = [
+      [F.gg_conflicts, 'Gussie numbers shared by two people', '#/cleanup/conflict', 'red'],
+      [F.needs_review, 'Records to check', '#/cleanup/review', 'red'],
+      [F.unmatched_results, 'Tournament scores without a bowler', '#/cleanup/unmatched', 'red'],
+      [F.needs_data, '200-game entries that need data', '#/needs', 'gold'],
+    ].filter((x) => x[0]);
+
+    // 4. every tournament year, by decade
+    const decades = {};
+    o.years.forEach((y) => { (decades[Math.floor(y.year / 10) * 10] ||= []).push(y); });
+    const yearLink = (y) => {
+      const upcoming = y.year > o.this_year;
+      const cls = y.cancelled ? 'cancelled' : !y.bowlers ? (upcoming ? 'upcoming' : 'empty') : '';
+      const tip = y.cancelled ? 'Cancelled' : [y.location || 'Host not recorded', y.to_confirm ? 'to confirm' : '', y.bowlers ? `${y.bowlers} bowled` : upcoming ? 'upcoming' : 'no bowlers recorded'].filter(Boolean).join(' · ');
+      return `<a class="yr ${cls}" href="#/tournament/${y.year}" title="${esc(tip)}" aria-label="${y.year}: ${esc(tip)}">${String(y.year).slice(2)}</a>`;
+    };
+
     app.innerHTML = `
-      <div class="pagehead"><div class="title"><h1>Overview</h1></div></div>
-      <div class="cards">
-        <a class="stat" href="#/bowlers"><span>Bowlers on record</span><b>${fmtNum(s.bowlers)}</b></a>
-        <a class="stat ${s.new_applications ? 'warn' : 'idle'}" href="#/applications"><span>New applications</span><b>${fmtNum(s.new_applications)}</b></a>
-        ${s.latest_year ? `<a class="stat" href="#/tournament/${s.latest_year}"><span>Bowled in ${s.latest_year}</span><b>${fmtNum(s.bowled_latest_year)}</b></a>` : ''}
-        <a class="stat ${s.gg_conflicts ? 'warn' : 'idle'}" href="#/cleanup/conflict"><span>Shared GG#s</span><b>${fmtNum(s.gg_conflicts)}</b></a>
-        <a class="stat ${s.needs_review ? 'warn' : 'idle'}" href="#/cleanup/review"><span>Records to check</span><b>${fmtNum(s.needs_review)}</b></a>
-        <a class="stat ${s.unmatched_results ? 'warn' : 'idle'}" href="#/cleanup/unmatched"><span>Scores without a bowler</span><b>${fmtNum(s.unmatched_results)}</b></a>
-        <a class="stat ${s.needs_data ? 'gold' : 'idle'}" href="#/needs"><span>Records that need data</span><b>${fmtNum(s.needs_data)}</b></a>
-      </div>
+      <div class="pagehead"><div class="title"><h1>Overview</h1><span class="muted small">Idaho Gutter Gussie Club records</span></div></div>
       <div class="card">
-        <form id="quick" class="find">
-          <div class="field"><label for="quick-q">Find a bowler</label>
-            <input id="quick-q" name="q" type="search" placeholder="Name, previous name, GG# or USBC #" autofocus></div>
-          <button class="ghost">Search</button>
+        <form id="quick" class="find" role="search">
+          <div class="field"><label for="quick-q">Search the records</label>
+            <input id="quick-q" name="q" type="search" placeholder="Name, previous name, GG#, USBC #, year or town" autocomplete="off" autofocus
+              aria-describedby="quick-hint"></div>
+          <button class="ghost">Search bowlers</button>
           <a class="btn ghost need-edit" href="#/bowler/new">Add a bowler</a>
         </form>
-      </div>`;
+        <ul class="suggest" id="suggest" hidden></ul>
+        <p class="small muted" id="quick-hint" style="margin:8px 0 0">Type a year (1985) or a town (Jerome) to jump to that tournament.</p>
+      </div>
+
+      <h2 class="section">What’s in the database</h2>
+      <div class="cards five">${tiles.map(([href, label, n, line]) => `
+        <a class="stat" href="${href}"><span>${label}</span><b>${n}</b><small>${esc(line)}</small></a>`).join('')}</div>
+
+      <div class="two">
+        <section class="card">
+          <h2>How complete the records are</h2>
+          <p class="small muted">Club records are being rebuilt from decades of handwritten lists. Each bar opens the records still missing it.</p>
+          <ul class="complete">${rows.map(([label, c, href, help]) => `
+            <li><a href="${href}"><span class="what">${label}${help ? `<small>${help}</small>` : ''}</span>
+              <span class="meter" aria-hidden="true"><span style="width:${pct(c)}%"></span></span>
+              <span class="howmuch"><b>${pct(c)}%</b><small>${fmtNum(c.have)} of ${fmtNum(c.of)}</small></span></a></li>`).join('')}</ul>
+          <div class="need-edit">
+            <p class="sub" style="margin-top:18px">Records to fix</p>
+            ${fixes.length ? `<ul class="fixes">${fixes.map(([n, label, href, tone]) => `
+              <li><span class="dot ${tone}" aria-hidden="true"></span><span>${fmtNum(n)} ${label}</span><a class="btn ghost small" href="${href}">Review</a></li>`).join('')}</ul>`
+              : '<p class="small muted" style="margin:0">Nothing to fix right now.</p>'}
+          </div>
+        </section>
+        <section class="card">
+          <div class="spread"><h2>Recently changed</h2>${can('people') ? '<a class="small" href="#/people/history">All changes</a>' : ''}</div>
+          ${o.recent.length ? `<ul class="recent">${o.recent.map((a) => {
+            const link = targetLink(a);
+            return `<li>${link ? `<a href="${link}">${esc(a.summary)}</a>` : `<span>${esc(a.summary)}</span>`}
+              <small>${esc(a.user_name || 'Unknown')} · <time datetime="${esc(a.at)}">${esc(when(a.at))}</time></small></li>`;
+          }).join('')}</ul>` : '<p class="muted small" style="margin:0">No changes yet.</p>'}
+        </section>
+      </div>
+
+      <section class="card">
+        <div class="spread"><h2>Browse by year</h2><span class="small muted">Filled in = bowlers recorded · faded = none recorded yet · dashed = upcoming</span></div>
+        <div class="decades">${Object.keys(decades).sort().map((d) => `
+          <div class="decade"><span class="dlabel">${d}s</span><div class="yrs">${'<span></span>'.repeat(decades[d][0].year % 10)}${decades[d].map(yearLink).join('')}</div></div>`).join('')}</div>
+      </section>`;
+
+    // Suggestions while typing: tournament years and host towns. Enter still searches bowlers (a number could be a GG#).
+    const towns = {};
+    o.years.forEach((y) => { if (y.location && !y.cancelled) (towns[y.location] ||= []).push(y.year); });
+    const box = $('#suggest'), input = $('#quick-q');
+    input.addEventListener('input', () => {
+      const q = input.value.trim().toLowerCase();
+      const items = [];
+      if (/^\d{2,4}$/.test(q)) o.years.filter((y) => String(y.year).startsWith(q) || (q.length === 2 && String(y.year).endsWith(q)))
+        .slice(0, 4).forEach((y) => items.push(`<li><a href="#/tournament/${y.year}"><b>${y.year} tournament</b> <span class="muted">${esc(y.cancelled ? 'Cancelled' : y.location || 'Host not recorded')}</span></a></li>`));
+      if (q.length >= 2 && !/^\d+$/.test(q)) Object.keys(towns).filter((t) => t.toLowerCase().includes(q)).slice(0, 4)
+        .forEach((t) => items.push(`<li><span><b>${esc(t)}</b> hosted</span> ${towns[t].map((y) => `<a href="#/tournament/${y}">${y}</a>`).join(' ')}</li>`));
+      box.innerHTML = items.join('');
+      box.hidden = !items.length;
+    });
     $('#quick').addEventListener('submit', (e) => {
       e.preventDefault();
       location.hash = `#/bowlers?q=${encodeURIComponent(e.target.q.value.trim())}`;
@@ -332,6 +422,9 @@
           <option value="">All records</option>
           <option value="conflict"${flag === 'conflict' ? ' selected' : ''}>Shared GG#</option>
           <option value="review"${flag === 'review' ? ' selected' : ''}>Needs checking</option>
+          <option value="no_usbc"${flag === 'no_usbc' ? ' selected' : ''}>Needs a USBC average</option>
+          <option value="no_address"${flag === 'no_address' ? ' selected' : ''}>No mailing address</option>
+          <option value="no_email"${flag === 'no_email' ? ' selected' : ''}>No email</option>
         </select>
       </form>
       <div id="flagnote"></div>
@@ -365,7 +458,10 @@
       const fl = f.flag.value;
       $('#flagnote').innerHTML = fl === 'conflict'
         ? '<div class="note">These bowlers share a GG# with someone else. Open each one and give the person who doesn’t own the number her correct GG#.</div>'
-        : fl === 'review' ? '<div class="note">The import couldn’t settle something on these records. Open each one, fix it, then press “Mark as checked”.</div>' : '';
+        : fl === 'review' ? '<div class="note">The import couldn’t settle something on these records. Open each one, fix it, then press “Mark as checked”.</div>'
+        : fl === 'no_usbc' ? '<div class="note">These bowlers bowled in the last five tournaments but have fewer than 3 years bowled, so their Gussie average comes from their USBC average, and none is on file.</div>'
+        : fl === 'no_address' ? '<div class="note">Living members with no street address or city on file. They’re left off mailing labels.</div>'
+        : fl === 'no_email' ? '<div class="note">Living members with no email on file.</div>' : '';
       $('#count').textContent = `${fmtNum(data.total)} found`;
       $('#rows').innerHTML = data.bowlers.map((b) => `
           <tr class="click" data-id="${b.id}">
@@ -662,6 +758,7 @@
   const roleOptions = (sel) => Object.entries(ME.roles).map(([k, v]) => `<option value="${k}"${k === sel ? ' selected' : ''}>${esc(v.label)}</option>`).join('');
 
   async function people(tab) {
+    if (arg === 'history') tabMemory.people = 'activity'; // from the Overview's "All changes" link
     setNav('people');
     if (!can('people')) { app.innerHTML = '<div class="note">Only the portal manager can see accounts.</div>'; return; }
     const list = await api('people');
