@@ -120,6 +120,11 @@ a.stat:hover{border-color:var(--purple);color:var(--ink)}
 .stat.warn > span,.stat.warn b{color:var(--red)}
 .stat.gold{border-color:var(--gold)}
 .stat.gold b{color:var(--gold-text)}
+.stat small{font-size:13px;line-height:1.4;color:var(--muted)}
+.cards.five{grid-template-columns:repeat(5,minmax(0,1fr))}
+@media(max-width:1250px){.cards.five{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:700px){.cards.five{grid-template-columns:repeat(2,minmax(0,1fr))}}
+h2.section{margin:4px 0 12px}
 .stat.idle{background:var(--paper)}
 .stat.idle b{color:var(--muted)}
 
@@ -226,6 +231,42 @@ a.tag:hover{color:inherit;text-decoration:underline}
 #toast{position:fixed;bottom:20px;left:50%;z-index:60;transform:translateX(-50%);padding:10px 20px;border-radius:999px;background:var(--ink);color:var(--white);font-size:14px;box-shadow:0 8px 24px rgba(60,18,79,.25);opacity:0;pointer-events:none;transition:opacity .2s}
 #toast.show{opacity:1}
 #toast.err{background:var(--red)}
+
+/* ---------- overview ---------- */
+.suggest{list-style:none;margin:8px 0 0;padding:6px;max-width:640px;border:1px solid var(--line);border-radius:12px;background:var(--white)}
+.suggest li{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;min-height:36px;padding:4px 10px;border-radius:var(--radius-field);font-size:14px}
+.suggest li > a:first-child{flex:1;text-decoration:none;color:var(--ink)}
+.suggest li:hover{background:var(--lav-light)}
+.complete{list-style:none;margin:0;padding:0}
+.complete a{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(80px,1fr) 92px;align-items:center;gap:14px;padding:10px 0;border-top:1px solid var(--line-soft);color:var(--ink);text-decoration:none;font-size:14px}
+.complete li:first-child a{border-top:0}
+.complete a:hover .what{color:var(--purple);text-decoration:underline}
+.complete small,.howmuch small{display:block;font-size:13px;color:var(--muted)}
+.meter{height:8px;border-radius:4px;background:var(--lav);overflow:hidden}
+.meter span{display:block;height:100%;border-radius:4px;background:var(--purple)}
+.howmuch{text-align:right;line-height:1.3}
+.fixes{list-style:none;margin:0;padding:0}
+.fixes li{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--line-soft);font-size:14px}
+.fixes li:first-child{border-top:0}
+.fixes li > span:nth-child(2){flex:1}
+.dot{width:10px;height:10px;flex:0 0 auto;border-radius:50%;background:var(--gold)}
+.dot.red{background:var(--red)}
+.recent{list-style:none;margin:0;padding:0}
+.recent li{padding:9px 0;border-top:1px solid var(--line-soft);font-size:14px;line-height:1.4}
+.recent li:first-child{border-top:0;padding-top:0}
+.recent a{color:var(--ink);text-decoration:none}
+.recent a:hover{color:var(--purple);text-decoration:underline}
+.recent small{display:block;margin-top:2px;font-size:13px;color:var(--muted)}
+.decades{display:grid;gap:8px}
+.decade{display:grid;grid-template-columns:56px minmax(0,1fr);align-items:center;gap:10px}
+.dlabel{font:400 16px var(--display);color:var(--muted)}
+.yrs{display:grid;grid-template-columns:repeat(10,minmax(0,1fr));gap:6px}
+.yr{display:grid;place-items:center;min-height:36px;border:1px solid var(--lav);border-radius:var(--radius-field);background:var(--lav-light);color:var(--ink);font-size:14px;text-decoration:none}
+.yr:hover{border-color:var(--purple);color:var(--purple)}
+.yr.empty{background:transparent;border-color:var(--line-soft);color:var(--muted)}
+.yr.upcoming{background:transparent;border-style:dashed;border-color:var(--field);color:var(--muted)}
+.yr.cancelled{background:var(--neutral);color:var(--muted);text-decoration:line-through}
+@media(max-width:700px){.yrs{grid-template-columns:repeat(5,minmax(0,1fr))}.complete a{grid-template-columns:minmax(0,1fr) 84px}.complete .meter{grid-column:1/-1;grid-row:2}}
 
 /* ---------- years bowled and 200-game years ---------- */
 .years{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px}
